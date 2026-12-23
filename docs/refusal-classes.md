@@ -203,9 +203,12 @@ partition it is on, and a leaf's `UNLOGGED`, and the replica identity or `FORCE 
 SECURITY` of a partition at any level, leaf or partitioned, is judged as the root's is, naming
 the partition: PostgreSQL does not carry either setting from a partitioned table to its
 partitions, so the replica identity next step names an `ALTER TABLE` for each table it is on.
-What PostgreSQL clones onto every partition from the
+A partition another role owns is named with its owner. What PostgreSQL clones onto every partition from the
 root, such as a row trigger or a foreign key, is named once, as the root's; so is a foreign key
-from a partitioned table, which its partitions' clones do not repeat. An
+from a partitioned table, which its partitions' clones do not repeat. `CheckCopySwapTree`, which
+proves a tree's root for the per-partition copy-and-swap flow that is being built, raises the same causes
+less `copy-and-swap-partitioned`, and sizes the disk headroom over every partition; no route
+calls it yet. An
 environment refusal also carries the typed `CopySwapSetting` the operator must change
 (`wal_level`, or `rds.logical_replication` where the server defines that parameter;
 `max_replication_slots` or `max_wal_senders`; none for disk), so an adapter never parses
@@ -264,6 +267,7 @@ consumer that acts on causes skips the advisory ones or shows them as a heads-up
 | `copy-and-swap-partition-target` | The table is a partition, at any depth; the detail names the root of its tree | `by-design` | A partition's shape is bound by its parent's partition key and the rows routed to it, so a partition tree is rebuilt from its root and never from one of its partitions; the detail names the root, and the next step points at another way, since the route refuses the root's tree too. Reported beside `copy-and-swap-partitioned`, and followed by the two causes below when the root's tree has them, so the first refusal already says whether the root would be refused as well. |
 | `copy-and-swap-partition-foreign` | A partition in the table's tree, read from its root at any depth, is a foreign table; the detail names each | `by-design` | Its rows live on another server, so the copy cannot write them into a shadow and the swap cannot rename the partition locally. Reported beside `copy-and-swap-partitioned`. |
 | `copy-and-swap-partition-schema` | A partition in the table's tree, read from its root at any depth, is in another schema than the root's; the detail names each | `capability-boundary` | The tree's shadow is built in the root's schema, which needs `CREATE` on that one schema; placing shadow partitions in other schemas is a later extension. Reported beside `copy-and-swap-partitioned`. |
+| `copy-and-swap-partition-owner` | A partition in the table's tree, read from its root at any depth, is owned by another role than the root; the detail names each with its owner | `environmental` | The copy reads every partition as the table's owner, and the shadow tree the swap puts in place has that one owner, so another owner would neither let the copy read the partition nor survive the swap. `CheckCopySwapTree`, which no route calls yet, admits the same tree once the operator makes the table's owner the partition's (`ALTER TABLE ... OWNER TO`). Reported beside `copy-and-swap-partitioned`. |
 | `copy-and-swap-unlogged` | The table is UNLOGGED, while the shadow would be permanent | `capability-boundary` | Preserving persistence requires an explicit shadow-creation path. |
 | `copy-and-swap-force-rls` | The table has `FORCE ROW LEVEL SECURITY`, so the owner-run copier would be filtered reading the source and rejected filling the policy-carrying shadow | `capability-boundary` | Copying under a `BYPASSRLS` role or deferring the policies to cutover is a planned capability; either needs a decision the engine has not made. |
 | `copy-and-swap-dependent-views` | A view or materialized view selects from the table | `capability-boundary` | The view's rewrite rule is bound to the table's OID and would keep reading the retained old table after the swap; recreating dependents at cutover is a planned capability. |

@@ -29,9 +29,10 @@ const anotherWay = "make this change another way"
 // scope, at most one per cause, or none when the shape is supported.
 // Whole-table facts are decided before key and dependent facts, so the
 // first cause, the one a single-cause consumer reads, is the one that needs
-// the largest change. The replica identity is decided last: a NOTHING
-// identity is the one environmental cause, so it leads, and sets the
-// verdict's class, only when no capability boundary refuses the table too.
+// the largest change. The environmental causes, a partition another role
+// owns and a NOTHING replica identity, are decided last, so one leads, and
+// sets the verdict's class, only when no capability boundary refuses the
+// table too.
 func refuseCopySwapShape(f copySwapShapeFacts) []CopySwapShapeCause {
 	// INV: RF-1, RF-2 — every decider runs, and any cause refuses the
 	// table; reporting them all changes what is said, not what is admitted.
@@ -51,6 +52,7 @@ func refuseCopySwapShape(f copySwapShapeFacts) []CopySwapShapeCause {
 		refuseSubscriptions,
 		refuseDependents,
 		refuseReplicaIdentityIndex,
+		refusePartitionOwners,
 		refuseReplicaIdentity,
 	} {
 		if cause, refused := decide(f); refused {
@@ -148,6 +150,26 @@ func refuseOtherSchemaPartitions(f copySwapShapeFacts) (CopySwapShapeCause, bool
 		Detail: fmt.Sprintf("%s in another schema than the tree's root: %s",
 			counted(n, "partition is", "partitions are"), strings.Join(f.otherSchemaPartitions, ", ")),
 		NextStep: "copy-and-swap builds a tree's shadow in its root's schema and doesn't place partitions in other schemas yet; " + anotherWay,
+	}, true
+}
+
+// refusePartitionOwners refuses a tree any partition of which another role
+// than the root owns. The copy reads each partition as the root's owner,
+// and the shadow partitions the swap puts in their place are all owned by
+// that role, so a partition's own owner would neither let the copy read it
+// nor survive the swap.
+func refusePartitionOwners(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	n := len(f.otherOwnerPartitions)
+	if n == 0 {
+		return CopySwapShapeCause{}, false
+	}
+	return CopySwapShapeCause{
+		Cause: CopySwapCausePartitionOwner,
+		Detail: fmt.Sprintf("%s by another role than the table's owner: %s",
+			counted(n, "partition is owned", "partitions are owned"), strings.Join(f.otherOwnerPartitions, ", ")),
+		NextStep: "a tree copy-and-swap would copy as the table's owner and swap in a tree with that one owner, and doesn't run yet; " +
+			"making the table's owner the owner of " + pick(n, "that partition", "those partitions") + " with ALTER TABLE ... OWNER TO " +
+			"is a prerequisite for it, not a way to run it today, so " + anotherWay,
 	}, true
 }
 

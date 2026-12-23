@@ -1941,7 +1941,10 @@ owner's ownership of each extended-statistics object the swap renames, and `USAG
 `TestCheckCopySwapRefusesAStatisticsObjectInTheTablesSchemaTheOwnerCannotCreateIn`,
 `TestCheckCopySwapRefusesAStatisticsObjectTheOwnerDoesNotOwn`, and
 `TestCopyAndSwapRefusesAStatisticsObjectInASchemaWithoutCreateAtPreflight`), `CheckCopySwapShape` (PK usability, `REPLICA
-IDENTITY`, and the dependents RF-2 names), and `CheckCopySwapEnvironment`
+IDENTITY`, and the dependents RF-2 names), `CheckCopySwapTree` (the same checks for the root
+of a declarative partition tree, its shape judged across its partitions and its disk headroom
+sized over every partition, minting a target whose `Tree` reports true; no route calls it
+yet), and `CheckCopySwapEnvironment`
 (first the table owner's own `USAGE` and `CREATE` on the table's schema, which the shadow
 build runs as and an engine role's own grant does not cover, refused as a `PrivilegeError`
 naming the owner and the `GRANT` and pinned by

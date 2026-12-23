@@ -68,6 +68,11 @@ const (
 	// read from its root, is in another schema than the root's, while the
 	// shadow tree is built in the root's schema alone.
 	CopySwapCausePartitionSchema CopySwapRefusalCause = "copy-and-swap-partition-schema"
+	// CopySwapCausePartitionOwner means a partition under the table is
+	// owned by another role than the table. The copy reads each partition
+	// as the table's owner, and the shadow tree the swap puts in its place
+	// is owned by that one role.
+	CopySwapCausePartitionOwner CopySwapRefusalCause = "copy-and-swap-partition-owner"
 	// CopySwapCauseUnlogged means the table is UNLOGGED, while the shadow
 	// created by LIKE would be permanent.
 	CopySwapCauseUnlogged CopySwapRefusalCause = "copy-and-swap-unlogged"
@@ -116,6 +121,7 @@ func CopySwapRefusalCauses() []CopySwapRefusalCause {
 		CopySwapCausePartitionTarget,
 		CopySwapCausePartitionForeign,
 		CopySwapCausePartitionSchema,
+		CopySwapCausePartitionOwner,
 		CopySwapCauseUnlogged,
 		CopySwapCauseForceRLS,
 		CopySwapCauseDependentViews,
@@ -135,7 +141,8 @@ func CopySwapRefusalCauses() []CopySwapRefusalCause {
 // volume cause — a server setting, a foreign slot, exhausted slot or sender
 // headroom, a short or unmeasured volume — are environmental: the same table
 // is admitted once state outside the engine changes, and no engine release
-// is waited on. Every other shape cause is a capability boundary: a wider key
+// is waited on. So is a partition another role owns: the operator gives it to
+// the table's owner. Every other shape cause is a capability boundary: a wider key
 // family, an index replica identity other decoders may rely on, an OID-bound
 // dependent re-pointed at cutover, a persistence or row-security path the
 // engine has not built. A partition named as the target and a tree with a
@@ -146,6 +153,7 @@ func CopySwapRefusalCauses() []CopySwapRefusalCause {
 func (c CopySwapRefusalCause) Class() refusal.Class {
 	switch c {
 	case CopySwapCauseReplicaIdentity,
+		CopySwapCausePartitionOwner,
 		CopySwapCauseLogicalDecodingUnavailable,
 		CopySwapCauseSlotCollision,
 		CopySwapCauseSlotHeadroom,
@@ -210,7 +218,12 @@ type UnsupportedCopySwapShapeError struct {
 // copySwapShapeError returns the refusal for facts outside v1 scope, or nil
 // when the shape is supported.
 func copySwapShapeError(f copySwapShapeFacts) error {
-	causes := refuseCopySwapShape(f)
+	return shapeErrorFrom(f, refuseCopySwapShape(f))
+}
+
+// shapeErrorFrom is the refusal for causes decided from f, primary first,
+// or nil when there are none.
+func shapeErrorFrom(f copySwapShapeFacts, causes []CopySwapShapeCause) error {
 	if len(causes) == 0 {
 		return nil
 	}
@@ -283,7 +296,11 @@ type copySwapShapeFacts struct {
 	partitionsIdentityIndexes []string
 	unloggedPartitions        []string
 	forceRLSPartitions        []string
-	replicaIdentity           string
+	// otherOwnerPartitions names a tree root's partitions, at any depth,
+	// that another role than the root owns, each as "schema.partition owned
+	// by role"; empty for every other table.
+	otherOwnerPartitions []string
+	replicaIdentity      string
 	// replicaIdentityIndex names the index a replica identity of USING
 	// INDEX selects, and is empty for every other identity.
 	replicaIdentityIndex string
@@ -347,6 +364,12 @@ func CheckCopySwapShape(ctx context.Context, pool *pgxpool.Pool, schema, table s
 		return CopySwapShape{}, err
 	}
 	// INV: ST-6, RF-1, RF-2, RF-3
+	return mintCopySwapShape(facts, table, role, false), nil
+}
+
+// mintCopySwapShape is the proof for a table whose facts a shape check
+// has admitted, the root of a partition tree when tree is set.
+func mintCopySwapShape(facts copySwapShapeFacts, table string, role PrivilegedRole, tree bool) CopySwapShape {
 	return CopySwapShape{
 		copySwapShape: copySwapShape{
 			database:  facts.database,
@@ -356,9 +379,10 @@ func CheckCopySwapShape(ctx context.Context, pool *pgxpool.Pool, schema, table s
 			pkType:    PKType(facts.pkType),
 			ownerRole: role.Owner(),
 			oid:       facts.oid,
+			tree:      tree,
 		},
 		logicalDecoding: role.LogicalDecoding(),
-	}, nil
+	}
 }
 
 // CheckCopySwapPartitioning returns the refusal CheckCopySwapShape gives

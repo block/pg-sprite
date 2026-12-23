@@ -1,0 +1,221 @@
+package preflight_test
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/pg-sprite/internal/testutil"
+	"github.com/block/pg-sprite/pkg/preflight"
+)
+
+// createEventsTree builds app.events, partitioned by RANGE (id) on its
+// bigint primary key, with a leaf and a sub-partitioned partition whose own
+// leaves are a level down, and fills every leaf with rows so each one has
+// a size of its own.
+func (f copySwapShapeFixture) createEventsTree(t *testing.T) {
+	t.Helper()
+	f.exec(t, `
+		CREATE TABLE %s.events (
+			id bigint PRIMARY KEY,
+			note text NOT NULL
+		) PARTITION BY RANGE (id)`)
+	f.exec(t, `
+		CREATE TABLE %s.events_low PARTITION OF %[1]s.events
+			FOR VALUES FROM (0) TO (1000)`)
+	f.exec(t, `
+		CREATE TABLE %s.events_high PARTITION OF %[1]s.events
+			FOR VALUES FROM (1000) TO (3000)
+			PARTITION BY RANGE (id)`)
+	f.exec(t, `
+		CREATE TABLE %s.events_high_a PARTITION OF %[1]s.events_high
+			FOR VALUES FROM (1000) TO (2000)`)
+	f.exec(t, `
+		CREATE TABLE %s.events_high_b PARTITION OF %[1]s.events_high
+			FOR VALUES FROM (2000) TO (3000)`)
+	f.exec(t, `
+		INSERT INTO %s.events (id, note)
+		SELECT g, repeat('x', 100) FROM generate_series(0, 2999) AS g`)
+}
+
+// checkTree runs the tree admission with unlimited disk unless env says
+// otherwise.
+func (f copySwapShapeFixture) checkTree(t *testing.T, table string, env preflight.CopySwapEnvironment) (preflight.CopySwapTarget, error) {
+	t.Helper()
+	return preflight.CheckCopySwapTree(t.Context(), f.pool, f.schema, table, env)
+}
+
+var unlimitedDisk = preflight.CopySwapEnvironment{FreeDiskBytes: testutil.UnlimitedDisk}
+
+// A partition tree's root, whose only shape cause is being partitioned, is
+// proven by the tree check: the target names the root, its key, its owner,
+// and its OID, and reports that it is a tree. The plain check still
+// refuses the same root, and so does the shape recheck every single-
+// relation step runs, so a tree target cannot reach a plain table's shadow
+// build.
+func TestCheckCopySwapTreeMintsATargetForARoot(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.createEventsTree(t)
+
+	target, err := f.checkTree(t, "events", unlimitedDisk)
+	require.NoError(t, err)
+	assert.True(t, target.Tree())
+	assert.Equal(t, f.schema, target.Schema())
+	assert.Equal(t, "events", target.Table())
+	assert.Equal(t, "id", target.PKColumn())
+	assert.Equal(t, preflight.PKBigint, target.PKType())
+	var rootOID uint32
+	var owner string
+	require.NoError(t, f.pool.QueryRow(t.Context(),
+		`SELECT c.oid, pg_get_userbyid(c.relowner) FROM pg_class c WHERE c.oid = $1::regclass`,
+		pgx.Identifier{f.schema, "events"}.Sanitize()).Scan(&rootOID, &owner))
+	assert.Equal(t, rootOID, target.OID())
+	assert.Equal(t, owner, target.OwnerRole())
+
+	_, err = preflight.CheckCopySwap(t.Context(), f.pool, f.schema, "events", unlimitedDisk)
+	assert.Equal(t, preflight.CopySwapCausePartitioned, preflight.CopySwapRefusalCauseOf(err), "the plain check still refuses a tree")
+
+	tx, err := f.pool.Begin(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if err := tx.Rollback(context.WithoutCancel(t.Context())); err != nil {
+			t.Logf("roll back recheck: %v", err)
+		}
+	})
+	err = preflight.RecheckCopySwapShape(t.Context(), tx, target)
+	assert.Equal(t, preflight.CopySwapCausePartitioned, preflight.CopySwapRefusalCauseOf(err), "a single-relation step refuses a tree target")
+}
+
+// The disk headroom is twice the whole tree: a partitioned root stores
+// nothing itself, so the requirement is its partitions' heap, indexes,
+// and TOAST at every depth. Exactly that much free space is admitted and
+// one byte less is refused; sized by the root alone it would be zero, and
+// any free space at all would pass.
+func TestCheckCopySwapTreeSizesTheDiskHeadroomOverEveryPartition(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.createEventsTree(t)
+	var treeBytes int64
+	require.NoError(t, f.pool.QueryRow(t.Context(), `
+		SELECT pg_total_relation_size($1::regclass)
+		     + pg_total_relation_size($2::regclass)
+		     + pg_total_relation_size($3::regclass)
+		     + pg_total_relation_size($4::regclass)
+		     + pg_total_relation_size($5::regclass)`,
+		f.schema+".events", f.schema+".events_low", f.schema+".events_high",
+		f.schema+".events_high_a", f.schema+".events_high_b").Scan(&treeBytes))
+	require.Positive(t, treeBytes)
+	required := 2 * treeBytes
+
+	_, err := f.checkTree(t, "events", preflight.CopySwapEnvironment{FreeDiskBytes: required})
+	require.NoError(t, err)
+
+	_, err = f.checkTree(t, "events", preflight.CopySwapEnvironment{FreeDiskBytes: required - 1})
+	var envErr *preflight.CopySwapEnvironmentError
+	require.ErrorAs(t, err, &envErr)
+	assert.Equal(t, preflight.CopySwapCauseDiskHeadroom, envErr.Cause)
+	assert.Equal(t, required, envErr.RequiredShadowBytes)
+}
+
+// A partition another role owns is refused, named with its owner: the copy
+// reads every partition as the root's owner, and the shadow tree the swap
+// puts in place has that one owner. The plain check names the same cause
+// beside the partitioned one. Ownership is the operator's to change, so
+// once the partition is the root owner's the same tree is admitted.
+func TestCheckCopySwapTreeRefusesAPartitionAnotherRoleOwns(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.createEventsTree(t)
+	role := f.schema + "_archiver"
+	_, err := f.pool.Exec(t.Context(), "CREATE ROLE "+role)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := f.pool.Exec(context.WithoutCancel(t.Context()), "DROP OWNED BY "+role+"; DROP ROLE "+role)
+		assert.NoError(t, err)
+	})
+	f.exec(t, `ALTER TABLE %s.events_high_b OWNER TO `+role)
+
+	_, err = f.checkTree(t, "events", unlimitedDisk)
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr)
+	assert.Equal(t, preflight.CopySwapCausePartitionOwner, shapeErr.Cause)
+	assert.Equal(t, "1 partition is owned by another role than the table's owner: "+f.schema+".events_high_b owned by "+role, shapeErr.Detail)
+	require.Len(t, shapeErr.Causes, 1, "the partitioned cause is the one the tree check admits")
+
+	_, err = f.check(t, "events")
+	require.ErrorAs(t, err, &shapeErr)
+	var causes []preflight.CopySwapRefusalCause
+	for _, c := range shapeErr.Causes {
+		causes = append(causes, c.Cause)
+	}
+	assert.Equal(t, []preflight.CopySwapRefusalCause{preflight.CopySwapCausePartitioned, preflight.CopySwapCausePartitionOwner}, causes)
+
+	f.exec(t, `ALTER TABLE %s.events_high_b OWNER TO CURRENT_USER`)
+	_, err = f.checkTree(t, "events", unlimitedDisk)
+	assert.NoError(t, err, "the same tree is admitted once the root's owner owns every partition")
+}
+
+// The tree check proves a root and nothing else: a partition is refused as
+// one, with the root to make the change on, and a plain table is
+// ErrNotPartitionTree, since CheckCopySwap is what proves it.
+func TestCheckCopySwapTreeRefusesWhatIsNotARoot(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.createEventsTree(t)
+	f.exec(t, `
+		CREATE TABLE %s.orders (
+			id bigint PRIMARY KEY,
+			total numeric NOT NULL
+		)`)
+
+	_, err := f.checkTree(t, "events_high", unlimitedDisk)
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr)
+	assert.Equal(t, preflight.CopySwapCausePartitioned, shapeErr.Cause)
+	require.GreaterOrEqual(t, len(shapeErr.Causes), 2)
+	assert.Equal(t, preflight.CopySwapCausePartitionTarget, shapeErr.Causes[1].Cause)
+	assert.Equal(t, "the table is a partition of the tree rooted at "+f.schema+".events", shapeErr.Causes[1].Detail)
+
+	_, err = f.checkTree(t, "orders", unlimitedDisk)
+	assert.ErrorIs(t, err, preflight.ErrNotPartitionTree)
+}
+
+// The tree check run by an engine role that is not the table's owner: it
+// admits a tree the owner owns throughout, comparing each partition's owner
+// to the root's and not to the connected role; it asks for replication
+// access when the run decodes WAL, which the engine role lacks; and it
+// refuses a statistics object on the root that the owner owns but cannot
+// rename, since it holds no CREATE on that object's schema.
+func TestCheckCopySwapTreeAsAnEngineRole(t *testing.T) {
+	f := newStatisticsFixture(t)
+	f.grant(t, fmt.Sprintf(`
+		CREATE TABLE %[1]s.events (
+		    id  bigint PRIMARY KEY,
+		    qty integer NOT NULL,
+		    sku text NOT NULL
+		) PARTITION BY RANGE (id);
+		CREATE TABLE %[1]s.events_low PARTITION OF %[1]s.events
+		    FOR VALUES FROM (0) TO (1000);
+		ALTER TABLE %[1]s.events OWNER TO %[2]s;
+		ALTER TABLE %[1]s.events_low OWNER TO %[2]s`,
+		f.schema, pgx.Identifier{f.owner}.Sanitize()))
+	check := func(env preflight.CopySwapEnvironment) error {
+		env.FreeDiskBytes = testutil.UnlimitedDisk
+		_, err := preflight.CheckCopySwapTree(t.Context(), f.engine, f.schema, "events", env)
+		return err
+	}
+	require.NoError(t, check(preflight.CopySwapEnvironment{}), "the owner owns the whole tree")
+
+	var privErr *preflight.PrivilegeError
+	require.ErrorAs(t, check(preflight.CopySwapEnvironment{LogicalDecoding: true}), &privErr,
+		"a run that decodes WAL needs replication access")
+
+	other := testutil.NewSchema(t, f.admin)
+	f.grant(t, fmt.Sprintf(`
+		CREATE STATISTICS %[1]s.events_stat (ndistinct) ON qty, sku FROM %[2]s.events;
+		ALTER STATISTICS %[1]s.events_stat OWNER TO %[3]s`,
+		other, f.schema, pgx.Identifier{f.owner}.Sanitize()))
+	require.ErrorAs(t, check(preflight.CopySwapEnvironment{}), &privErr,
+		"the owner cannot create in the statistics object's schema")
+}

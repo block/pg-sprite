@@ -35,6 +35,10 @@ type copySwapPartitionFacts struct {
 	// root's is.
 	unlogged []string
 	forceRLS []string
+	// otherOwner names each partition, at any depth, owned by another role
+	// than the root as "schema.partition owned by role": the copy reads the
+	// partitions as the root's owner.
+	otherOwner []string
 }
 
 // gatherCopySwapPartitionFacts reads the partition facts of the tree under
@@ -63,7 +67,7 @@ func gatherCopySwapPartitionFacts(ctx context.Context, db rowQuerier, root copyS
 	var p copySwapPartitionFacts
 	err := db.QueryRow(ctx, q, args...).Scan(
 		&p.triggers, &p.rules, &p.foreignKeysOut, &p.foreignKeysIn, &p.dependentViews, &p.publications, &p.subscriptions, &p.dependents,
-		&p.identityNothing, &p.identityIndexes, &p.unlogged, &p.forceRLS)
+		&p.identityNothing, &p.identityIndexes, &p.unlogged, &p.forceRLS, &p.otherOwner)
 	if err != nil {
 		return copySwapPartitionFacts{}, fmt.Errorf("read partition facts: %w", err)
 	}
@@ -93,7 +97,7 @@ const copySwapPartitionFactsSQL = `
 			 WHERE child.relispartition
 		),
 		parts AS (
-			SELECT p.oid, p.relkind, p.relpersistence, p.relforcerowsecurity, p.relreplident, p.reltype, p.relnamespace,
+			SELECT p.oid, p.relkind, p.relpersistence, p.relforcerowsecurity, p.relreplident, p.reltype, p.relnamespace, p.relowner,
 			       pg_catalog.concat(pn.nspname, '.', p.relname) AS name,
 			       pg_catalog.format('%I.%I', pn.nspname, p.relname) AS quoted
 			  FROM tree t
@@ -183,7 +187,10 @@ const copySwapPartitionFactsSQL = `
 		       (SELECT COALESCE(pg_catalog.array_agg(parts.name ORDER BY parts.name), '{}')
 		          FROM parts
 		         WHERE (parts.relkind OPERATOR(pg_catalog.=) 'r' OR parts.relkind OPERATOR(pg_catalog.=) 'p')
-		           AND parts.relforcerowsecurity)`
+		           AND parts.relforcerowsecurity),
+		       (SELECT COALESCE(pg_catalog.array_agg(pg_catalog.concat(parts.name, ' owned by ', pg_catalog.pg_get_userbyid(parts.relowner)) ORDER BY parts.name), '{}')
+		          FROM parts
+		         WHERE parts.relowner OPERATOR(pg_catalog.<>) (SELECT root.relowner FROM pg_catalog.pg_class root WHERE root.oid OPERATOR(pg_catalog.=) $1::pg_catalog.oid))`
 
 // addPartitionFacts folds the partition facts into the root's: each object
 // on a partition joins the list of its kind after the root's own, so the
@@ -204,6 +211,7 @@ func (f *copySwapShapeFacts) addPartitionFacts(p copySwapPartitionFacts) {
 	f.partitionsIdentityIndexes = p.identityIndexes
 	f.unloggedPartitions = p.unlogged
 	f.forceRLSPartitions = p.forceRLS
+	f.otherOwnerPartitions = p.otherOwner
 }
 
 // isTreeRoot reports whether the table is a partitioned table that is not
