@@ -3,6 +3,7 @@ package preflight
 import (
 	"context"
 	"fmt"
+	"strings"
 )
 
 // copySwapPartitionFacts is what the shape check reads from the partitions
@@ -36,22 +37,68 @@ type copySwapPartitionFacts struct {
 	forceRLS []string
 }
 
-// gatherCopySwapPartitionFacts reads the partition facts of the tree rooted
-// at rootOID. It is a statement of its own beside the root's shape facts,
-// like the publication read, and the caller runs it only for a partitioned
+// gatherCopySwapPartitionFacts reads the partition facts of the tree under
+// root. It is a statement of its own beside the root's shape facts, like
+// the publication read, and the caller runs it only for a partitioned
 // table that is not itself a partition: a partition named as the target is
 // refused as one, and its subtree is read when the change names the root.
-// Every catalog name is pg_catalog-qualified, as the root's facts are.
-func gatherCopySwapPartitionFacts(ctx context.Context, db rowQuerier, rootOID uint32) (copySwapPartitionFacts, error) {
-	// INV: CO-9 — pg_catalog-qualified like the shape facts it completes.
-	const q = `
-		WITH parts AS (
-			SELECT p.oid, p.relkind, p.relpersistence, p.relforcerowsecurity, p.relreplident, p.reltype,
-			       pg_catalog.concat(pn.nspname, '.', p.relname) AS name
-			  FROM pg_catalog.pg_partition_tree($1::pg_catalog.oid::pg_catalog.regclass) t
+// The partitions are found by walking pg_inherits through children that are
+// partitions, a catalog read that takes no lock on them, as the root's
+// facts do. A partition's publications are those that name it and, on a
+// server with FOR TABLES IN SCHEMA, those that publish its schema when that
+// is not the root's: the root's own publications already name the root's
+// schema. Every catalog name is pg_catalog-qualified, as the root's facts
+// are.
+func gatherCopySwapPartitionFacts(ctx context.Context, db rowQuerier, root copySwapShapeFacts) (copySwapPartitionFacts, error) {
+	schemaMembers := ""
+	args := []any{root.oid, EngineSchema}
+	if root.serverVersion >= schemaPublicationsSince {
+		schemaMembers = `UNION
+		                        SELECT pn.pnpubid, p.oid FROM pg_catalog.pg_publication_namespace pn
+		                          JOIN pg_catalog.pg_class p ON p.relnamespace OPERATOR(pg_catalog.=) pn.pnnspid
+		                         WHERE pn.pnnspid OPERATOR(pg_catalog.<>) $3`
+		args = append(args, root.namespaceOID)
+	}
+	q := strings.Replace(copySwapPartitionFactsSQL, schemaMembersMarker, schemaMembers, 1)
+	var p copySwapPartitionFacts
+	err := db.QueryRow(ctx, q, args...).Scan(
+		&p.triggers, &p.rules, &p.foreignKeysOut, &p.foreignKeysIn, &p.dependentViews, &p.publications, &p.subscriptions, &p.dependents,
+		&p.identityNothing, &p.identityIndexes, &p.unlogged, &p.forceRLS)
+	if err != nil {
+		return copySwapPartitionFacts{}, fmt.Errorf("read partition facts: %w", err)
+	}
+	return p, nil
+}
+
+// schemaMembersMarker is where copySwapPartitionFactsSQL takes the
+// FOR TABLES IN SCHEMA memberships of a server that records them.
+const schemaMembersMarker = "/* schema members */"
+
+// copySwapPartitionFactsSQL reads the facts gatherCopySwapPartitionFacts
+// returns: $1 is the root's OID, $2 the engine schema, and $3, when the
+// schema memberships are read, the root's schema.
+//
+// INV: CO-9 — pg_catalog-qualified like the shape facts it completes.
+const copySwapPartitionFactsSQL = `
+		WITH RECURSIVE tree(relid) AS (
+			SELECT i.inhrelid
+			  FROM pg_catalog.pg_inherits i
+			  JOIN pg_catalog.pg_class child ON child.oid OPERATOR(pg_catalog.=) i.inhrelid
+			 WHERE i.inhparent OPERATOR(pg_catalog.=) $1::pg_catalog.oid AND child.relispartition
+			UNION ALL
+			SELECT i.inhrelid
+			  FROM tree t
+			  JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) t.relid
+			  JOIN pg_catalog.pg_class child ON child.oid OPERATOR(pg_catalog.=) i.inhrelid
+			 WHERE child.relispartition
+		),
+		parts AS (
+			SELECT p.oid, p.relkind, p.relpersistence, p.relforcerowsecurity, p.relreplident, p.reltype, p.relnamespace,
+			       pg_catalog.concat(pn.nspname, '.', p.relname) AS name,
+			       pg_catalog.format('%I.%I', pn.nspname, p.relname) AS quoted
+			  FROM tree t
 			  JOIN pg_catalog.pg_class p ON p.oid OPERATOR(pg_catalog.=) t.relid
 			  JOIN pg_catalog.pg_namespace pn ON pn.oid OPERATOR(pg_catalog.=) p.relnamespace
-			 WHERE t.level OPERATOR(pg_catalog.>) 0
 		)
 		SELECT
 		       (SELECT COALESCE(pg_catalog.array_agg(pg_catalog.concat(tg.tgname, ' on partition ', parts.name) ORDER BY parts.name, tg.tgname), '{}')
@@ -88,10 +135,12 @@ func gatherCopySwapPartitionFacts(ctx context.Context, db rowQuerier, rootOID ui
 		                 WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_rewrite'::pg_catalog.regclass
 		                   AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
 		                   AND (v.relkind OPERATOR(pg_catalog.=) 'v' OR v.relkind OPERATOR(pg_catalog.=) 'm')) dv),
-		       (SELECT COALESCE(pg_catalog.array_agg(pg_catalog.concat(pb.pubname, ' for partition ', parts.name) ORDER BY parts.name, pb.pubname), '{}')
-		          FROM pg_catalog.pg_publication_rel pr
-		          JOIN parts ON parts.oid OPERATOR(pg_catalog.=) pr.prrelid
-		          JOIN pg_catalog.pg_publication pb ON pb.oid OPERATOR(pg_catalog.=) pr.prpubid),
+		       (SELECT COALESCE(pg_catalog.array_agg(pp.description ORDER BY pp.description), '{}')
+		          FROM (SELECT DISTINCT pg_catalog.concat(pb.pubname, ' for partition ', parts.name) AS description
+		                  FROM (SELECT pr.prpubid AS pubid, pr.prrelid AS relid FROM pg_catalog.pg_publication_rel pr
+		                        /* schema members */) m
+		                  JOIN parts ON parts.oid OPERATOR(pg_catalog.=) m.relid
+		                  JOIN pg_catalog.pg_publication pb ON pb.oid OPERATOR(pg_catalog.=) m.pubid) pp),
 		       (SELECT COALESCE(pg_catalog.array_agg(pg_catalog.concat(s.subname, ' into partition ', parts.name) ORDER BY parts.name, s.subname), '{}')
 		          FROM pg_catalog.pg_subscription_rel sr
 		          JOIN parts ON parts.oid OPERATOR(pg_catalog.=) sr.srrelid
@@ -120,7 +169,7 @@ func gatherCopySwapPartitionFacts(ctx context.Context, db rowQuerier, rootOID ui
 		                                    WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_rewrite'::pg_catalog.regclass
 		                                      AND vr.oid OPERATOR(pg_catalog.=) d.objid
 		                                      AND (v.relkind OPERATOR(pg_catalog.=) 'v' OR v.relkind OPERATOR(pg_catalog.=) 'm'))) dep),
-		       (SELECT COALESCE(pg_catalog.array_agg(parts.name ORDER BY parts.name), '{}')
+		       (SELECT COALESCE(pg_catalog.array_agg(parts.quoted ORDER BY parts.name), '{}')
 		          FROM parts
 		         WHERE (parts.relkind OPERATOR(pg_catalog.=) 'r' OR parts.relkind OPERATOR(pg_catalog.=) 'p')
 		           AND parts.relreplident OPERATOR(pg_catalog.=) 'n'),
@@ -135,15 +184,6 @@ func gatherCopySwapPartitionFacts(ctx context.Context, db rowQuerier, rootOID ui
 		          FROM parts
 		         WHERE (parts.relkind OPERATOR(pg_catalog.=) 'r' OR parts.relkind OPERATOR(pg_catalog.=) 'p')
 		           AND parts.relforcerowsecurity)`
-	var p copySwapPartitionFacts
-	err := db.QueryRow(ctx, q, rootOID, EngineSchema).Scan(
-		&p.triggers, &p.rules, &p.foreignKeysOut, &p.foreignKeysIn, &p.dependentViews, &p.publications, &p.subscriptions, &p.dependents,
-		&p.identityNothing, &p.identityIndexes, &p.unlogged, &p.forceRLS)
-	if err != nil {
-		return copySwapPartitionFacts{}, fmt.Errorf("read partition facts: %w", err)
-	}
-	return p, nil
-}
 
 // addPartitionFacts folds the partition facts into the root's: each object
 // on a partition joins the list of its kind after the root's own, so the

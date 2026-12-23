@@ -251,8 +251,12 @@ type copySwapShapeFacts struct {
 	database string
 	schema   string
 	// table is the table's own name, as the catalog spells it.
-	table           string
-	oid             uint32
+	table string
+	oid   uint32
+	// namespaceOID is the table's schema, and serverVersion the
+	// server_version_num, which the publication reads need.
+	namespaceOID    uint32
+	serverVersion   int
 	relkind         string
 	relpersistence  string
 	forceRLS        bool
@@ -489,8 +493,8 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 		                 WHERE k.confrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'f'
 		                   AND k.conparentid OPERATOR(pg_catalog.=) 0
 		                   AND k.conrelid OPERATOR(pg_catalog.<>) c.oid
-		                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_partition_tree(c.oid::pg_catalog.regclass) pt
-		                                    WHERE pt.relid OPERATOR(pg_catalog.=) k.conrelid)) fk),
+		                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_partition_ancestors(k.conrelid::pg_catalog.regclass) a
+		                                    WHERE a.relid::pg_catalog.oid OPERATOR(pg_catalog.=) c.oid)) fk),
 		       (SELECT COALESCE(pg_catalog.array_agg(t.tgname::pg_catalog.text ORDER BY t.tgname), '{}')
 		          FROM pg_catalog.pg_trigger t
 		         WHERE t.tgrelid OPERATOR(pg_catalog.=) c.oid
@@ -577,13 +581,11 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 			CASE WHEN $1 OPERATOR(pg_catalog.=) '' THEN pg_catalog.quote_ident($2)
 			     ELSE pg_catalog.quote_ident($1) OPERATOR(pg_catalog.||) '.' OPERATOR(pg_catalog.||) pg_catalog.quote_ident($2) END)`
 	var f copySwapShapeFacts
-	var namespaceOID uint32
-	var version int
 	err := db.QueryRow(ctx, q, schema, table, EngineSchema).Scan(
 		&f.database, &f.schema, &f.oid, &f.relkind, &f.relpersistence, &f.forceRLS, &f.isPartition, &f.hasSubclass, &f.inheritsParents,
 		&f.partitionRoot, &f.foreignPartitions, &f.otherSchemaPartitions, &f.replicaIdentity, &f.replicaIdentityIndex,
 		&f.pkColumns, &f.pkColumn, &f.pkType, &f.pkDeferrable, &f.foreignKeysOut, &f.foreignKeysIn, &f.triggers, &f.rules, &f.dependentViews,
-		&namespaceOID, &version, &f.subscriptions, &f.dependents)
+		&f.namespaceOID, &f.serverVersion, &f.subscriptions, &f.dependents)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return copySwapShapeFacts{}, unresolvedTargetCause(ctx, db, schema, table)
 	}
@@ -600,13 +602,13 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 	if f.relkind != "r" && f.relkind != "p" {
 		return copySwapShapeFacts{}, fmt.Errorf("%w: %s has relkind %q", ErrNotTable, qualifiedName(schema, table), f.relkind)
 	}
-	publications, err := publicationsOf(ctx, db, f.oid, namespaceOID, version)
+	publications, err := publicationsOf(ctx, db, f.oid, f.namespaceOID, f.serverVersion)
 	if err != nil {
 		return copySwapShapeFacts{}, fmt.Errorf("gather copy-and-swap shape facts for %s: %w", qualifiedName(schema, table), err)
 	}
 	f.publications = publicationsOtherThanEngine(publications, CopySwapDecodingName(f.database, f.schema, table))
 	if f.isTreeRoot() {
-		partitions, err := gatherCopySwapPartitionFacts(ctx, db, f.oid)
+		partitions, err := gatherCopySwapPartitionFacts(ctx, db, f)
 		if err != nil {
 			return copySwapShapeFacts{}, fmt.Errorf("gather copy-and-swap shape facts for %s: %w", qualifiedName(schema, table), err)
 		}

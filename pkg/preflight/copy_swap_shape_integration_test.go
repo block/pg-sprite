@@ -397,9 +397,8 @@ func TestCheckCopySwapShapeNamesAnInheritanceChildOnce(t *testing.T) {
 // each partition the tree copy-and-swap could never rebuild: a foreign
 // table, whose rows live on another server, and a partition in another
 // schema than the root's, at any depth. A sub-partitioned partition in the
-// tree is refused as a partition, naming the root to make the change on,
-// and for the same tree causes, read from that root, so its refusal says the
-// root is refused too. The tree has no primary key, since PostgreSQL
+// tree is refused as a partition, naming its root, and for the same tree
+// causes, read from that root, so its refusal says the root is refused too. The tree has no primary key, since PostgreSQL
 // refuses a foreign partition under a parent with a unique index. The
 // wrapper has no handler: defining the foreign table needs none, and
 // nothing here reads through it.
@@ -730,17 +729,22 @@ func TestCheckCopySwapShapeSetsAsideTheEnginesOwnTriggerOnAPartition(t *testing.
 
 // The tree causes are read from the catalog alone, taking no lock on the
 // partitions they describe: with another session holding ACCESS EXCLUSIVE
-// on a sibling, as a DETACH or a rewrite does, a leaf's dry-run check and
-// its full shape check still return the typed refusal at once rather than
-// queue behind that lock.
+// on a sibling, as a DETACH or a rewrite does, a leaf's dry-run check, its
+// full shape check, and the root's, which reads every partition and the
+// keys that reference the tree, still return the typed refusal at once
+// rather than queue behind that lock.
 func TestCheckCopySwapShapeReadsTheTreeWithoutLockingItsPartitions(t *testing.T) {
 	f := newCopySwapShapeFixture(t)
 	f.exec(t, `
 		CREATE TABLE %s.events (
-			id bigint NOT NULL
+			id bigint PRIMARY KEY
 		) PARTITION BY RANGE (id)`)
 	f.exec(t, `CREATE TABLE %s.events_a PARTITION OF %[1]s.events FOR VALUES FROM (0) TO (1000)`)
 	f.exec(t, `CREATE TABLE %s.events_b PARTITION OF %[1]s.events FOR VALUES FROM (1000) TO (2000)`)
+	f.exec(t, `
+		CREATE TABLE %s.event_refs (
+			event_id bigint REFERENCES %[1]s.events (id)
+		)`)
 
 	holder, err := f.pool.Begin(t.Context())
 	require.NoError(t, err)
@@ -762,6 +766,10 @@ func TestCheckCopySwapShapeReadsTheTreeWithoutLockingItsPartitions(t *testing.T)
 	_, err = f.check(t, "events_a")
 	require.ErrorAs(t, err, &shapeErr, "the shape check waited on the sibling's lock")
 	assert.Contains(t, shapeErr.Error(), string(preflight.CopySwapCausePartitionTarget))
+
+	_, err = f.check(t, "events")
+	require.ErrorAs(t, err, &shapeErr, "the root's shape check waited on the sibling's lock")
+	assert.Contains(t, shapeErr.Error(), "event_refs_event_id_fkey on "+f.schema+".event_refs")
 }
 
 // A foreign key from a table to itself is one foreign key: it is named once,
@@ -975,6 +983,49 @@ func TestCheckCopySwapShapeRefusesSchemaPublication(t *testing.T) {
 	requireCopySwapCause(t, err, preflight.CopySwapCausePublicationMember)
 	_, err = other.check(t, "elsewhere")
 	require.NoError(t, err, "a schema publication does not publish tables of other schemas")
+}
+
+// A FOR TABLES IN SCHEMA publication of a partition's schema publishes that
+// partition though no pg_publication_rel row names it, so a tree root in
+// another schema is refused for it, named with the partition. The form
+// exists from PostgreSQL 15.
+func TestCheckCopySwapShapeNamesASchemaPublicationOfAPartition(t *testing.T) {
+	if major(t) < 15 {
+		t.Skip("FOR TABLES IN SCHEMA publications exist from PostgreSQL 15")
+	}
+	f := newCopySwapShapeFixtureInOwnDatabase(t)
+	archive := testutil.NewSchema(t, f.pool)
+	f.exec(t, `
+		CREATE TABLE %s.events (
+			id bigint PRIMARY KEY
+		) PARTITION BY RANGE (id)`)
+	f.exec(t, fmt.Sprintf(`CREATE TABLE %s.events_old PARTITION OF %%[1]s.events FOR VALUES FROM (0) TO (1000)`, archive))
+	_, err := f.pool.Exec(t.Context(), `CREATE PUBLICATION pub_archive FOR TABLES IN SCHEMA `+archive)
+	require.NoError(t, err)
+
+	_, err = f.check(t, "events")
+
+	causes := shapeCauses(t, err)
+	assert.Contains(t, causes[preflight.CopySwapCausePublicationMember].Detail, "pub_archive for partition "+archive+".events_old")
+}
+
+// The replica identity next step quotes a partition's name as quote_ident
+// does, so the statement runs as printed: a bare Events_A would fold to
+// events_a and name another table.
+func TestCheckCopySwapShapeQuotesAPartitionInTheReplicaIdentityStep(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.exec(t, `
+		CREATE TABLE %s.events (
+			id bigint PRIMARY KEY
+		) PARTITION BY RANGE (id)`)
+	f.exec(t, `CREATE TABLE %s."Events_A" PARTITION OF %[1]s.events FOR VALUES FROM (0) TO (1000)`)
+	f.exec(t, `ALTER TABLE %s."Events_A" REPLICA IDENTITY NOTHING`)
+
+	_, err := f.check(t, "events")
+
+	causes := shapeCauses(t, err)
+	assert.Equal(t, `run ALTER TABLE `+f.schema+`."Events_A" REPLICA IDENTITY DEFAULT with a short lock_timeout: `+
+		"it changes only the catalog, under a brief ACCESS EXCLUSIVE lock", causes[preflight.CopySwapCauseReplicaIdentity].NextStep)
 }
 
 // A subscription applying into the table binds it by OID: after the swap

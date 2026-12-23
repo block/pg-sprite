@@ -161,8 +161,8 @@ func treeCause(t *testing.T, f copySwapShapeFacts) CopySwapShapeCause {
 	return causes[1]
 }
 
-// A partition named as the target names its tree's root, as the table to
-// make the change on.
+// A partition named as the target names its tree's root, and points at
+// another way: the route refuses the root's tree as well.
 func TestPartitionTargetCauseNamesTheRoot(t *testing.T) {
 	f := supportedCopySwapShape()
 	f.isPartition = true
@@ -170,7 +170,7 @@ func TestPartitionTargetCauseNamesTheRoot(t *testing.T) {
 	c := treeCause(t, f)
 	assert.Equal(t, CopySwapCausePartitionTarget, c.Cause)
 	assert.Equal(t, "the table is a partition of the tree rooted at public.events", c.Detail)
-	assert.Equal(t, "copy-and-swap rebuilds a partition tree from its root; make the change on public.events, which carries it to every partition", c.NextStep)
+	assert.Equal(t, "copy-and-swap rebuilds a partition tree only from its root, public.events, and doesn't rebuild a partition tree yet; make this change another way", c.NextStep)
 }
 
 // A partition named as the target is refused as one, and then for every
@@ -288,6 +288,12 @@ func TestTreeReplicaIdentityNextStepNamesEachTable(t *testing.T) {
 	assert.Equal(t, "run ALTER TABLE public.events REPLICA IDENTITY DEFAULT, ALTER TABLE public.events_a REPLICA IDENTITY DEFAULT, "+
 		"and ALTER TABLE public.events_b REPLICA IDENTITY DEFAULT with a short lock_timeout: "+
 		"each changes only the catalog, under a brief ACCESS EXCLUSIVE lock", c.NextStep)
+
+	// A name PostgreSQL folds or cannot read bare is quoted, so the
+	// statement names this table and not public.orders.
+	f.table = "Orders"
+	f.partitionsIdentityNothing = nil
+	assert.Contains(t, treeCause(t, f).NextStep, `run ALTER TABLE public."Orders" REPLICA IDENTITY DEFAULT with`)
 }
 
 // A tree whose partitions carry triggers or rules of their own says where

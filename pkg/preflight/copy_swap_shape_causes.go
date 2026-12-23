@@ -3,6 +3,8 @@ package preflight
 import (
 	"fmt"
 	"strings"
+
+	"github.com/block/pg-sprite/pkg/statement"
 )
 
 // CopySwapShapeCause is one shape fact that puts a table outside the
@@ -104,7 +106,9 @@ func refusePartitioned(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 }
 
 // refusePartitionTarget refuses a partition, sub-partitioned or not, named
-// as the target, naming the root to run the change on instead.
+// as the target, naming its tree's root. The route rebuilds a tree only
+// from its root and refuses every tree today, so the next step points at
+// another way rather than at the root.
 func refusePartitionTarget(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 	if !f.isPartition {
 		return CopySwapShapeCause{}, false
@@ -112,7 +116,7 @@ func refusePartitionTarget(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 	return CopySwapShapeCause{
 		Cause:    CopySwapCausePartitionTarget,
 		Detail:   "the table is a partition of the tree rooted at " + f.partitionRoot,
-		NextStep: "copy-and-swap rebuilds a partition tree from its root; make the change on " + f.partitionRoot + ", which carries it to every partition",
+		NextStep: "copy-and-swap rebuilds a partition tree only from its root, " + f.partitionRoot + ", and doesn't rebuild a partition tree yet; " + anotherWay,
 	}, true
 }
 
@@ -180,7 +184,8 @@ func refusePrimaryKey(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 // table receive as the old row's key, so changing it is safe only when none
 // relies on it. A tree's leaves can carry both, so each is a decider of its
 // own; a table alone carries one. The NOTHING next step names one statement
-// per table that carries it: a partitioned table's REPLICA IDENTITY does
+// per table that carries it, each name quoted as quote_ident quotes it so
+// the statement can be run as printed: a partitioned table's REPLICA IDENTITY does
 // not reach its partitions, so one statement on the root fixes none of them.
 func refuseReplicaIdentity(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 	isNothing := f.replicaIdentity == "n"
@@ -194,7 +199,7 @@ func refuseReplicaIdentity(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 	}
 	var tables []string
 	if isNothing {
-		tables = append(tables, qualifiedName(f.schema, f.table))
+		tables = append(tables, statement.QuoteIdent(f.schema)+"."+statement.QuoteIdent(f.table))
 	}
 	tables = append(tables, f.partitionsIdentityNothing...)
 	statements := make([]string, len(tables))
