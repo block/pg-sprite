@@ -35,9 +35,12 @@ type partitionProgressJSON struct {
 // validatePartitionProgress refuses progress the column cannot hold or a
 // resume could not read back unambiguously: every entry names a partition,
 // with no NUL character, which jsonb cannot hold, and no partition is
-// listed twice. A checkpoint that carries partition progress keeps its
-// frontiers there alone, so its table-wide Watermark must be the zero
-// value; two frontiers for one run would leave a resume to choose.
+// listed twice. A partition is verified only once its whole key space has
+// landed: a checksum counts only through the complete watermark (CO-1), and
+// a resume skips a verified partition. A checkpoint that carries partition
+// progress keeps its frontiers there alone, so its table-wide Watermark
+// must be the zero value; two frontiers for one run would leave a resume to
+// choose.
 func validatePartitionProgress(progress []PartitionProgress, watermark copier.Watermark) error {
 	if len(progress) == 0 {
 		return nil
@@ -52,6 +55,9 @@ func validatePartitionProgress(progress []PartitionProgress, watermark copier.Wa
 		}
 		if strings.ContainsRune(p.Partition, 0) {
 			return fmt.Errorf("%w: partition progress names a partition with a NUL character, which jsonb cannot hold", ErrInvalidCheckpoint)
+		}
+		if p.Verified && !p.Watermark.Complete() {
+			return fmt.Errorf("%w: partition %s is verified before its whole key space landed", ErrInvalidCheckpoint, p.Partition)
 		}
 		if seen[p.Partition] {
 			return fmt.Errorf("%w: partition progress lists partition %s twice", ErrInvalidCheckpoint, p.Partition)
@@ -83,11 +89,12 @@ func partitionProgressColumn(progress []PartitionProgress) (json.RawMessage, err
 	return encoded, nil
 }
 
-// decodePartitionProgress reads the column back. NULL is no progress. A
-// value Save could not have written — not an array of entries, or entries
-// validatePartitionProgress would refuse — is an invariant violation, not
-// a resume point.
-func decodePartitionProgress(column []byte) ([]PartitionProgress, error) {
+// decodePartitionProgress reads the column back beside the row's own
+// table-wide watermark. NULL is no progress. A value Save could not have
+// written — not an array of entries, or entries validatePartitionProgress
+// would refuse beside that watermark — is an invariant violation, not a
+// resume point.
+func decodePartitionProgress(column []byte, watermark copier.Watermark) ([]PartitionProgress, error) {
 	if len(column) == 0 {
 		return nil, nil
 	}
@@ -102,7 +109,7 @@ func decodePartitionProgress(column []byte) ([]PartitionProgress, error) {
 			progress[i].Watermark = copier.NewWatermark(*e.Watermark)
 		}
 	}
-	if err := validatePartitionProgress(progress, copier.Watermark{}); err != nil {
+	if err := validatePartitionProgress(progress, watermark); err != nil {
 		return nil, fmt.Errorf("%w: stored %w", ErrInvariantViolation, err)
 	}
 	return progress, nil

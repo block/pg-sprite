@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/url"
 	"sync"
 	"testing"
@@ -397,7 +398,7 @@ func TestSaveReplacesThePartitionProgress(t *testing.T) {
 	assert.False(t, got.Watermark.Valid(), "the tree's run keeps no table-wide watermark")
 
 	cp.PartitionProgress = []checkpoint.PartitionProgress{
-		{Partition: "orders_low", Watermark: copier.NewWatermark(4000), Verified: true},
+		{Partition: "orders_low", Watermark: copier.NewWatermark(math.MaxInt64), Verified: true},
 		{Partition: "orders_high", Watermark: copier.NewWatermark(250)},
 	}
 	require.NoError(t, f.store.Save(t.Context(), lock, cp))
@@ -424,6 +425,39 @@ func TestSaveRefusesPartitionProgressBesideAWatermark(t *testing.T) {
 	err := f.store.Save(t.Context(), f.ordersLock(t), cp)
 	assert.ErrorIs(t, err, checkpoint.ErrInvalidCheckpoint)
 	assert.Equal(t, int64(0), f.rowCount(t), "nothing was written")
+}
+
+// A row holding partition progress beside a table-wide watermark is two
+// frontiers for one run, which Save refuses to write, so Load and Inspect
+// read it as an invariant violation rather than hand a resume both.
+func TestLoadRefusesARowWithPartitionProgressBesideAWatermark(t *testing.T) {
+	f := newStoreFixture(t)
+	f.ensure(t)
+	cp := ordersCheckpoint()
+	cp.Watermark = copier.Watermark{}
+	cp.PartitionProgress = []checkpoint.PartitionProgress{{Partition: "orders_low", Watermark: copier.NewWatermark(5)}}
+	require.NoError(t, f.store.Save(t.Context(), f.ordersLock(t), cp))
+	f.exec(t, `UPDATE "pgsprite"."pgsprite_checkpoint" SET watermark = 1000`)
+
+	_, err := f.store.Load(t.Context(), "app", "orders", cp.Fingerprints())
+	require.ErrorIs(t, err, checkpoint.ErrInvariantViolation, "a row Save could not have written is not a resume point")
+	_, err = f.store.Inspect(t.Context(), "app", "orders")
+	require.ErrorIs(t, err, checkpoint.ErrInvariantViolation)
+}
+
+// A partition marked verified before its whole key space landed would let
+// a resume skip a partition whose shadow is empty or partial, so Save
+// refuses it and writes nothing.
+func TestSaveRefusesAVerifiedPartitionWhoseFrontierIsNotComplete(t *testing.T) {
+	f := newStoreFixture(t)
+	f.ensure(t)
+	cp := ordersCheckpoint()
+	cp.Watermark = copier.Watermark{}
+	cp.PartitionProgress = []checkpoint.PartitionProgress{
+		{Partition: "orders_low", Watermark: copier.NewWatermark(5), Verified: true},
+	}
+	require.ErrorIs(t, f.store.Save(t.Context(), f.ordersLock(t), cp), checkpoint.ErrInvalidCheckpoint)
+	assert.Equal(t, int64(0), f.rowCount(t))
 }
 
 // A second Save for the same target replaces the one row rather than adding
