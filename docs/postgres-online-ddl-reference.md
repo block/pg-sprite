@@ -285,8 +285,9 @@ shows is the [`online-attach` execution contract](plan-report.md#execution-contr
 It takes `ATTACH PARTITION table DEFAULT` the same way, proving instead that the table holds
 no row of another partition's bound ([by hand](#attaching-a-table-as-the-default-partition)).
 It refuses a parent that has a `DEFAULT` partition unless the caller accepts its write window, a bound it cannot prove with a `CHECK`
-(such as an expression or collated partition key), and a parent index, key, or foreign key
-it cannot give the table (such as an `EXCLUDE` constraint or a `DEFERRABLE` key); for
+(such as a partition key of a composite type or under a nondeterministic collation), and a parent index, key, or foreign key
+it cannot give the table (such as an `EXCLUDE` constraint or a `DEFERRABLE` key, refused
+before the table is given anything); for
 those the manual steps below remain the
 online path, where you write the proof yourself
 ([limitations](limitations.md#boundaries-at-a-glance)).
@@ -1224,6 +1225,23 @@ Every other foreign-key change runs. A key the desired file drops runs as a
 destructive `DROP CONSTRAINT`; a key it adds runs as
 `ADD CONSTRAINT ... NOT VALID` followed by `VALIDATE CONSTRAINT`; and a
 changed key runs as the drop and the add.
+
+### `foreign-key-refused`
+
+| Verdict | Lock | Scan / rewrite | Dry-run exit |
+|---|---|---|---|
+| refused — never executed | — | — | 2 |
+
+The run was given `--refuse-foreign-keys` (`PGSPRITE_REFUSE_FOREIGN_KEYS`), a
+rule a project turns on to keep foreign keys out of its schema, and the plan
+adds one: an `ALTER TABLE ... ADD FOREIGN KEY`, or the `CREATE TABLE` of a new
+table that declares one. The class is `project-rule`. A key the live table
+already has, kept as it is, is not refused, and neither is its drop. Changing
+a key, or moving it to a new name, plans an added key, so it is refused. A
+statement pg-sprite refuses for its own reasons keeps that reason. A file with row security
+is refused whole when it declares a foreign key, even one the live table
+already has. Remove the key from the desired file, or drop the flag for this
+run. The flag is off by default.
 
 ### `table-not-found`
 

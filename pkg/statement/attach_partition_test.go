@@ -121,8 +121,8 @@ func TestAttachedPartitionIgnoresOtherStatements(t *testing.T) {
 }
 
 // A partition key as pg_get_partkeydef prints it: columns by name, an
-// expression by its printed text, and an explicit COLLATE or operator class
-// flagged.
+// expression as the deparser renders its node, and an explicit COLLATE or
+// operator class flagged.
 func TestPartitionKeyReadsColumnsAndExpressions(t *testing.T) {
 	strategy, elems, err := statement.PartitionKey(`RANGE (tenant_id, "Day", ((a + b)), lower(name), date_trunc('day'::text, ts))`)
 	require.NoError(t, err)
@@ -130,7 +130,7 @@ func TestPartitionKeyReadsColumnsAndExpressions(t *testing.T) {
 	assert.Equal(t, []statement.PartitionKeyElem{
 		{Column: "tenant_id"},
 		{Column: "Day"},
-		{Expression: "((a + b))"},
+		{Expression: "a + b"},
 		{Expression: "lower(name)"},
 		{Expression: "date_trunc('day'::text, ts)"},
 	}, elems)
@@ -139,4 +139,18 @@ func TestPartitionKeyReadsColumnsAndExpressions(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, statement.PartitionByList, strategy)
 	assert.Equal(t, []statement.PartitionKeyElem{{Column: "region", Collated: true, OpClass: true}}, elems)
+}
+
+// A key expression that names a COLLATE or an operator class keeps its
+// text: the grammar holds the clause apart from the expression's node, so
+// Expression is the expression alone and the clause is only flagged.
+func TestPartitionKeyReadsAnExpressionThatNamesACollationOrOperatorClass(t *testing.T) {
+	strategy, elems, err := statement.PartitionKey(`RANGE (lower(word) COLLATE "C", lower(path) text_pattern_ops, ((a + b)) COLLATE app."Ordered" app.text_ops)`)
+	require.NoError(t, err)
+	assert.Equal(t, statement.PartitionByRange, strategy)
+	assert.Equal(t, []statement.PartitionKeyElem{
+		{Expression: "lower(word)", Collated: true},
+		{Expression: "lower(path)", OpClass: true},
+		{Expression: "a + b", Collated: true, OpClass: true},
+	}, elems)
 }

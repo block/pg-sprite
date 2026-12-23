@@ -454,7 +454,8 @@ func TestAttachBoundCheckLetsAttachSkipItsScans(t *testing.T) {
 			requireNoScan(t, notices, "accounts_p1")
 		})
 
-		// Expression keys use the key expression as the server prints it.
+		// Expression keys use the key expression as the deparser renders
+		// the server's printed key.
 		t.Run("list on an expression", func(t *testing.T) {
 			f := newFixture(t)
 			f.exec(t, `
@@ -493,9 +494,9 @@ func TestAttachBoundCheckLetsAttachSkipItsScans(t *testing.T) {
 			check, _, notices := f.proveAndAttach(t, "points_low", "points_default", `ALTER TABLE %[1]s.points
 				ATTACH PARTITION %[1]s.points_low
 				FOR VALUES FROM (0) TO (10)`)
-			assert.Equal(t, `(((x + y))) IS NOT NULL`+
-				` AND (((x + y))) OPERATOR("pg_catalog".>=) CAST('0' AS integer)`+
-				` AND (((x + y))) OPERATOR("pg_catalog".<) CAST('10' AS integer)`, check)
+			assert.Equal(t, `(x + y) IS NOT NULL`+
+				` AND (x + y) OPERATOR("pg_catalog".>=) CAST('0' AS integer)`+
+				` AND (x + y) OPERATOR("pg_catalog".<) CAST('10' AS integer)`, check)
 			requireNoScan(t, notices, "points_low", "points_default")
 		})
 
@@ -567,11 +568,37 @@ func TestAttachBoundCheckRefusesAValueTheKeyTypeRejects(t *testing.T) {
 	})
 }
 
+// A list key expression that names a COLLATE compares as the server
+// relabels it: cast to its operator class's input type under the key's
+// collation, while its IS NOT NULL term keeps the bare expression. The
+// server takes the CHECK as proof, so the attach scans neither table.
+func TestAttachBoundCheckProvesAListKeyExpressionWithAnExplicitCollation(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.users (
+				id bigint NOT NULL,
+				name text
+			) PARTITION BY LIST (lower(name) COLLATE "C");
+			CREATE TABLE %[1]s.users_default PARTITION OF %[1]s.users DEFAULT;
+			CREATE TABLE %[1]s.users_a (
+				id bigint NOT NULL,
+				name text
+			);
+			INSERT INTO %[1]s.users VALUES (1, 'Bob');
+			INSERT INTO %[1]s.users_a VALUES (2, 'A'), (3, 'a')`)
+		check, _, notices := f.proveAndAttach(t, "users_a", "users_default", `ALTER TABLE %[1]s.users
+			ATTACH PARTITION %[1]s.users_a
+			FOR VALUES IN ('a')`)
+		assert.Equal(t, `(lower(name)) IS NOT NULL`+
+			` AND CAST((lower(name)) AS text) COLLATE "pg_catalog"."C" OPERATOR("pg_catalog".=) ANY (ARRAY[CAST('a' AS text)])`, check)
+		requireNoScan(t, notices, "users_a", "users_default")
+	})
+}
+
 // Keys the server's proof cannot match are refused from the catalog,
-// before anything is added: a hash key of a collatable type, whose
-// partition constraint carries no input collation, and a key expression
-// with an explicit COLLATE, whose text the printed key does not give apart
-// from it.
+// before anything is added, among them a hash key of a collatable type,
+// whose partition constraint carries no input collation.
 func TestAttachBoundCheckRefusesUnprovableKeys(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		t.Run("hash on text", func(t *testing.T) {
@@ -586,20 +613,6 @@ func TestAttachBoundCheckRefusesUnprovableKeys(t *testing.T) {
 			_, _, err := f.derive(t, `ALTER TABLE %[1]s.tags
 				ATTACH PARTITION %[1]s.tags_p0
 				FOR VALUES WITH (MODULUS 2, REMAINDER 0)`)
-			require.ErrorIs(t, err, errAttachBoundUnprovable)
-		})
-		t.Run("expression with an explicit COLLATE", func(t *testing.T) {
-			f := newFixture(t)
-			f.exec(t, `
-				CREATE TABLE %[1]s.tags (
-					name text
-				) PARTITION BY LIST (lower(name) COLLATE "C");
-				CREATE TABLE %[1]s.tags_a (
-					name text
-				)`)
-			_, _, err := f.derive(t, `ALTER TABLE %[1]s.tags
-				ATTACH PARTITION %[1]s.tags_a
-				FOR VALUES IN ('a')`)
 			require.ErrorIs(t, err, errAttachBoundUnprovable)
 		})
 		// Past 100 values the proof needs the CHECK's array to match the
