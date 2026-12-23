@@ -98,6 +98,18 @@ const (
 	// every row and then stop at the swap; the build refuses it before any
 	// shadow exists.
 	CauseStatementNewSequence RefusalCause = "shadow-statement-new-sequence"
+	// CauseShadowPartitionLocal means a partition of the tree the shadow
+	// mirrors carries something of its own that creating the shadow partition
+	// under the shadow parent would not reproduce (ST-5): an index or CHECK
+	// constraint defined on the partition alone, a column default, NOT NULL,
+	// column storage, or column compression its parent does not have,
+	// storage parameters on it or its TOAST table, another tablespace than
+	// its parent's, row-level security, an owner other than the root's, a
+	// comment, a replica identity other than DEFAULT, a column statistics
+	// target, an extended statistics object, or grants that differ from its
+	// shadow partition's. The swap would put a partition without it in its
+	// place.
+	CauseShadowPartitionLocal RefusalCause = "shadow-partition-local"
 	// CauseCutoverUnverified means the cutover gate was handed no usable
 	// data-equality proof (CO-1): the built-shadow proof or the verified
 	// shadow proof is empty, the two name different relations, the
@@ -271,8 +283,9 @@ const (
 	CauseResumeSlotForeign RefusalCause = "resume-slot-foreign"
 	// CauseResumePublicationForeign means the publication a live run's row
 	// records is not one the slot's drop would take as the route's (ST-3),
-	// such as one the table's drop left publishing no table under a table
-	// since made under the name. Runner.Discard refuses it before it drops
+	// such as one emptied by hand while the run's source stands; one the
+	// source's own drop emptied is taken with the slot. Runner.Discard
+	// refuses it before it drops
 	// anything, since the slot's drop would refuse the publication only
 	// once the slot is gone. The error wraps the *decode.ForeignStateError
 	// naming the publication and what is foreign about it; an operator
@@ -355,6 +368,7 @@ func RefusalCauses() []RefusalCause {
 		CauseStatementReadd,
 		CauseStatementNewColumn,
 		CauseStatementNewSequence,
+		CauseShadowPartitionLocal,
 		CauseCutoverUnverified,
 		CauseCutoverUndrained,
 		CauseCutoverUnfenced,
@@ -409,7 +423,7 @@ func (c RefusalCause) Invariant() string {
 	case CauseStatementReadd, CauseStatementNewColumn:
 		return "ST-11"
 	case CauseShadowOwner, CauseForeignRelation, CauseGrantsDiffer, CauseIdentityHandoff,
-		CauseSchemaDrift, CauseFidelityDrift, CauseIndexInvalid, CauseNameTaken:
+		CauseSchemaDrift, CauseFidelityDrift, CauseIndexInvalid, CauseNameTaken, CauseShadowPartitionLocal:
 		return "ST-5"
 	case CauseCutoverUnverified, CauseCutoverUndrained, CauseCutoverUnfenced, CauseCarriedDiverged:
 		return "CO-1"
@@ -456,7 +470,7 @@ func (c RefusalCause) Class() refusal.Class {
 		CauseRestartSwapCommitted, CauseCopyConversionDrift, CauseFinishAdmissionStale,
 		CauseResumeModeMismatch:
 		return refusal.ClassEnvironmental
-	case CauseStatementConversion, CauseStatementReadd, CauseStatementNewColumn, CauseStatementNewSequence:
+	case CauseStatementConversion, CauseStatementReadd, CauseStatementNewColumn, CauseStatementNewSequence, CauseShadowPartitionLocal:
 		return refusal.ClassCapabilityBoundary
 	case CauseLockUnproven, CauseProofEmpty, CauseStatementTarget, CauseGrantsDiffer,
 		CauseCutoverUnverified, CauseCutoverUndrained, CauseCarriedDiverged, CauseSwapMismatch, CauseResumeTerminal,

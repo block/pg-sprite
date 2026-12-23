@@ -53,8 +53,12 @@ then offers only `X25519MLKEM768` over TLS 1.3. The URL must verify the server
 (`sslmode=verify-full` or `verify-ca`, or `--ca-cert`), or the command is
 refused before it connects. The server must support the group: PostgreSQL 18
 or later with it in `ssl_groups`, built against a TLS library that implements
-it. A server that cannot negotiate it refuses the handshake, and the command
-fails with that server's TLS alert (`remote error: tls: handshake failure`).
+it. A server that cannot negotiate it refuses the handshake with a TLS alert
+(`remote error: tls: handshake failure`), and the command fails with an error
+that says post-quantum TLS was required, names `X25519MLKEM768` and
+`ssl_groups`, and carries that alert; a library caller matches it with
+`errors.Is(err, dbconn.ErrNoPQTLS)`. A certificate that does not verify fails
+as a certificate error, not as this one.
 Behind a connection pooler or proxy the requirement covers the hop to the
 pooler, not the hop from the pooler to PostgreSQL.
 
@@ -330,6 +334,15 @@ note[safer-idiom]:
 help[add-column-then-constraint]:
   add the plain column first, then build the constraint as a separate,
   named ADD CONSTRAINT with its online pattern
+…
+warning[row-type-change]:
+  column "ref" is added, dropped, or retyped by the plan, which changes
+  the table's row type: a session holding a statement it prepared before
+  the change that selects * from the table, or selects this column, fails
+  until it prepares the statement again (a changed result type fails with
+  SQLSTATE 0A000, "cached plan must not change result type") — list
+  columns instead of SELECT *, or let the driver prepare again
+…
 ```
 
 The `help` line is the fix: here, add the column, then add the constraint as
@@ -411,9 +424,10 @@ cannot apply here. The other acknowledgements work the same way:
 
 ### What the application sees after a column change
 
-Adding, dropping, or retyping a column changes the table's row type, and an
-application session that prepared a statement on the table before the change
-can fail after it, even when the change was instant. PostgreSQL
+Adding, dropping, retyping, or renaming a column changes the table's row
+type, and an application session that prepared a statement on the table
+before the change can fail after it, even when the change was instant.
+PostgreSQL
 [analyzes a prepared statement again](https://www.postgresql.org/docs/current/sql-prepare.html#SQL-PREPARE-NOTES)
 after a change to a table it uses, and
 [refuses to run it](https://github.com/postgres/postgres/blob/91b0627aeb4ce1af2504c63c09ab9a8b81c0f551/src/backend/utils/cache/plancache.c#L861-L868)
@@ -456,17 +470,21 @@ where it aborts the transaction, until the session prepares the statement
 again. What fails depends on what the statement returns, as observed on
 PostgreSQL 16:
 
-| Statement prepared before the change | `ADD COLUMN` | `DROP COLUMN` | `ALTER COLUMN TYPE` |
-|---|---|---|---|
-| `SELECT *`, or `INSERT ... RETURNING *` | fails, `0A000` | fails, `0A000` | fails, `0A000` |
-| Returns the changed column, by name or in an expression (`SELECT amount + 1`) | — | fails, `42703` (column does not exist) | fails, `0A000` |
-| Names the changed column anywhere else (`INSERT INTO t (id, legacy)`, `UPDATE t SET legacy = $1`, a `WHERE`) | — | fails, `42703`, even when prepared again | runs |
-| Names only other columns, or returns no rows without naming the column | runs | runs | runs |
+| Statement prepared before the change | `ADD COLUMN` | `DROP COLUMN` | `ALTER COLUMN TYPE` | `RENAME COLUMN` |
+|---|---|---|---|---|
+| `SELECT *`, or `INSERT ... RETURNING *` | fails, `0A000` | fails, `0A000` | fails, `0A000` | fails, `0A000` |
+| Returns the changed column, by name or in an expression (`SELECT amount + 1`) | — | fails, `42703` (column does not exist) | fails, `0A000` | fails, `42703` (the old name does not exist) |
+| Names the changed column anywhere else (`INSERT INTO t (id, legacy)`, `UPDATE t SET legacy = $1`, a `WHERE`) | — | fails, `42703`, even when prepared again | runs | fails, `42703`, even when prepared again |
+| Names only other columns, or returns no rows without naming the column | runs | runs | runs | runs |
 
-A dropped column is the one change preparing again does not fix: a statement
-that names the column fails with `42703` until the application stops naming
-it, so deploy code that no longer reads or writes the column before the plan
-drops it.
+A dropped column is a change preparing again does not fix: a statement that
+names the column fails with `42703` until the application stops naming it,
+so deploy code that no longer reads or writes the column before the plan
+drops it. A renamed column fails the same way under its old name, which the
+advisory carries as `previous_column`: no rolling deploy can switch every
+instance to the new name the moment the rename commits, so prefer adding the
+new column and dropping the old one as separate steps, as the rename's
+refusal says.
 
 A copy-and-swap retype behaves the same as an in-place one. The swap points
 the table's name at the new table, and a prepared statement does not stay on
@@ -493,14 +511,26 @@ transaction on the error, or for pgJDBC set `autosave=conservative`.
 altogether, at the cost of parsing every statement. For a dropped column,
 stop naming it in the application first, as above.
 
-A desired-state plan says so: `diff` and `migrate --desired --dry-run` print a
-`warning[row-type-change]` for each column the plan adds, drops, or retypes,
-with the advice for that change, and the JSON report carries it in
-`advisories` with the column and `change` (`add`, `drop`, or `retype`)
-([plan-report.md](plan-report.md#advisory-kinds-advisorieskind-diff-source-only)).
-A change the plan refuses runs nothing, so it gets no warning. The warning
-changes neither the plan nor the exit code. `migrate --alter --dry-run` does
-not report it yet.
+The plan says so before the change runs: `migrate --alter --dry-run`, `diff`,
+and `migrate --desired --dry-run` print a `warning[row-type-change]` for each
+column the change adds, drops, or retypes, with the advice for that change, and
+the JSON report carries it in `advisories` with the column and `change`
+(`add`, `drop`, `retype`, or `rename`)
+([plan-report.md](plan-report.md#advisory-kinds-advisorieskind)).
+An alter dry run warns once per operation that names the column, so a
+statement that drops and re-adds a column gets both warnings, and does not
+warn about an operation that leaves the live table as it is: an
+`ADD COLUMN IF NOT EXISTS` of a column the table has, a `DROP COLUMN IF EXISTS`
+of one it lacks, or a retype to the column's own type. A desired-state
+plan does not warn about a change it refuses, since that change runs nothing.
+`migrate --alter --dry-run` also warns on a `RENAME COLUMN` (`change`
+`rename`), naming the column by its new name, though it refuses the rename
+itself (`app-breaking-rename`), since every statement that names the old
+column breaks. A desired file cannot express a rename: a column under a new
+name is a drop of the old one and an add of the new one, and the plan warns
+on both.
+The warning changes neither the plan, its fingerprint, nor the exit code. A
+run without `--dry-run` does not repeat it: its verdict reports what ran.
 
 ## Rewrite a table online
 
@@ -531,6 +561,17 @@ note:
   disk — and wrote nothing; the run reads it again before anything
   executes
 …
+warning[row-type-change]:
+  column "user_id" is added, dropped, or retyped by the plan, which
+  changes the table's row type: a session holding a statement it prepared
+  before the change that selects * from the table, or selects this column,
+  fails until it prepares the statement again (a changed result type fails
+  with SQLSTATE 0A000, "cached plan must not change result type") — list
+  columns instead of SELECT *, or let the driver prepare again
+
+docs:
+  https://github.com/block/pg-sprite/blob/main/docs/cli.md#what-the-application-sees-after-a-column-change
+
 copy-and-swap:
   - live: writes to public.orders keep flowing and stream through a
     replication slot, and a run that streams stops once the slot holds
@@ -625,9 +666,12 @@ holds the table through the cutover stops the run
 attempts, 20s by default; `--cutover-attempts 2 --lock-timeout 1s` gives way
 after 2.5s, and the largest budget allowed, 10 attempts with `--lock-timeout`
 just under 15s, waits about 172s, with a `--block-writes` run's writes blocked
-throughout ([cutover](copy-and-swap.md#cutover)). Every other step of the
+throughout ([cutover](copy-and-swap.md#cutover)). A cutover whose lock
+requests time out behind a session it does not wait for, such as a `VACUUM`,
+stops with the same code and `attempts`. Every other step of the
 run that locks the table, the drop of the old table included, gives way after
-`--lock-timeout` too ([lock budget](copy-and-swap.md#lock-budget)).
+`--lock-timeout` too, with the same code and no `attempts`
+([lock budget](copy-and-swap.md#lock-budget)).
 Choosing between live and offline, what a run needs, and how to stop one are
 in [copy-and-swap.md](copy-and-swap.md).
 
@@ -950,6 +994,12 @@ summary:
   never connects to `--url`, which the run refuses, also from `PGSPRITE_URL`.
 - Source files load with `--schema` first on the search path and `public`
   after it, as an apply runs them.
+- The scratch tables hold no rows, so an add that PostgreSQL refuses only on
+  a table with rows, a `NOT NULL` column with no default, plans as
+  metadata-only. When the database the files describe holds rows, pass
+  `--assume-tables-hold-rows`, or set `PGSPRITE_ASSUME_TABLES_HOLD_ROWS=1`,
+  and the plan treats every table as one that holds rows and refuses the add
+  with `not-null-without-default`. It is off by default.
 - A source directory with no `.sql` file, or none left after `--exclude`, is
   an empty schema, so the first schema files of a project are planned as new.
 - Every source file must be a desired file: one that is not fails the run
@@ -969,6 +1019,48 @@ summary:
   executing nothing.
 - `--extension-schema` and `--foreign-key-schema` are refused, since the
   scratch database holds only what the source files declare.
+
+### Keep foreign keys out of the schema
+
+A project that does not use foreign keys can have pg-sprite refuse any plan
+that adds one. Pass `--refuse-foreign-keys` to `diff` or `migrate`, or set
+`PGSPRITE_REFUSE_FOREIGN_KEYS=1`. It is off by default.
+
+```sh
+pg-sprite diff --source-dir main --target-dir pr --refuse-foreign-keys
+```
+
+```text
+desired file: pr/kids.sql (table)
+
+statement 1:
+  CREATE TABLE public.kids (id bigint PRIMARY KEY, parent_id bigint REFERENCES public.parents (id));
+
+error[foreign-key-refused]:
+  refused — this run refuses foreign keys (--refuse-foreign-keys), and
+  this statement adds one. Remove the foreign key from the desired file
+
+note:
+  refusal class: project-rule
+```
+
+- An `ALTER TABLE ... ADD FOREIGN KEY`, and the `CREATE TABLE` of a new table
+  that declares one, are refused with reason `foreign-key-refused` and class
+  `project-rule`. The run exits 2 and executes nothing.
+- A key the live table already has is left alone. Keeping it as it is plans
+  nothing, and removing it from the file plans its drop as usual.
+- Changing a key, or moving it to a new name, plans an added key, so it is
+  refused too. A changed key's statement also drops the old one, so a
+  `migrate` run without the destructive acknowledgement reports
+  `destructive-change` first.
+- A new table that the create path refuses for its shape reports that
+  refusal, not `foreign-key-refused`, since removing the key would not let it
+  run.
+- A file with row security is refused whole when it declares a foreign key,
+  even one the live table already has.
+- In a `--source-dir` run the rule applies to the `--target-dir` files only.
+- `migrate --alter` runs the reviewed statement as written, so it cannot be
+  combined with the flag.
 
 ### Apply the file
 
@@ -1633,9 +1725,16 @@ it under `publication_left`. A second `discard` drops it if the first
 failed for a passing reason. A publication that is not of the engine's shape
 (it publishes other tables, say) is one `discard` never drops: a discard
 that finds one before it drops anything is refused with
-`resume-publication-foreign` and drops nothing, and one altered after that
+`resume-publication-foreign`, names it under `publication_refused`, and drops
+nothing, and one altered after that
 reading is the `publication_left` stop. Either way, check that nothing uses
-it, drop it by hand with `DROP PUBLICATION`, and run `discard` again. Dropping a live
+it, drop it by hand with `DROP PUBLICATION`, and run `discard` again. A
+table dropped and made again under its name after a live run stopped leaves
+the run's publication publishing no table; `discard` takes it with the slot
+when the run's own source, by the OID its checkpoint row records, no longer
+exists, and says so with `source_replaced`. A run whose source was dropped
+and made again has its shadow dropped like any other, and it may hold the
+only copy of the old table's rows, so rename it first to keep them. Dropping a live
 run's slot waits for a server process still holding it, such as the stream
 of a run whose host died, which the server ends after `wal_sender_timeout`,
 or, where that is `0`, only once the connection is found dead, which can take
@@ -1740,10 +1839,11 @@ the schema and table names. With the table gone there is no shape to prove:
   the discard then finds no shadow to drop.
 - **What is dropped.** The shadow, when it is the table the run built as the
   checkpoint row records it; then the slot and the publication, which
-  `DROP TABLE` leaves publishing no table. This discard is the only drop
-  that takes such a publication as pg-sprite's, since only it has proven
-  the table gone, so it also clears one `reap` left. The report never names
-  a write fence.
+  `DROP TABLE` leaves publishing no table. This discard and the discard of
+  a table dropped and made again under its name (`source_replaced` above)
+  are the drops that take such a publication as pg-sprite's, since only
+  they have proven the run's table gone; this one also clears one `reap`
+  left. The report never names a write fence.
 - **Refused, with exit 2 and nothing dropped:**
   - a relation of another kind under the table's name, such as a view
     (`relation-exists`): it is yours to rename or drop first. A table made
@@ -1787,13 +1887,13 @@ report names everything it dropped. `--json` prints the
 
 #### Discard report
 
-`discard --json` prints one object, `format_version` 1. A consumer must reject
+`discard --json` prints one object, `format_version` 2. A consumer must reject
 a version it does not know; the version is bumped whenever a field is added,
 removed, or changes meaning.
 
 | Field | Meaning |
 |---|---|
-| `format_version` | The report's shape, 1 |
+| `format_version` | The report's shape, 2 |
 | `table` | The table as given |
 | `outcome` | `discarded`, `nothing-to-discard`, `refused` (exit 2, nothing dropped), or `stopped` (exit 1, the fields below name what was dropped before the failure) |
 | `cause` | The refusal cause of a `refused` or `stopped` discard; `""` otherwise, and for a stop that was not a refusal. A stop on a lock wait that ran out carries `budget-lock-exceeded` whether it is `refused` or `stopped`: run `discard` again once the holding session has finished. Otherwise it is one of the causes the command names, `table-lock-held`, `table-lock-unconfirmed`, `slot-active`, `relation-exists`, and `insufficient-privileges`; a copy-and-swap shape cause from the preflight ([`CopySwapRefusalCause`](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause)); or a shadow operation cause from the engine ([`RefusalCause`](refusal-classes.md#shadow-operation-refusals-keyed-on-refusalcause)), of which a discard meets `restart-swap-committed`, `resume-row-terminal`, `resume-row-mismatch`, and `resume-slot-foreign` as above, `resume-publication-foreign` when the publication of the run's slot name is in a shape the slot's drop would refuse (nothing is dropped; drop the publication by hand, then run `discard` again), and, for a table dropped after its run stopped, `cutover-outcome-ambiguous`, `resume-source-changed`, and `shadow-unrecorded`; `cutover-relation-replaced` when the table was dropped or replaced after the discard proved it, and again after it proved it once more; `shadow-foreign-relation` and `shadow-owner-mismatch` when a relation under the shadow's name, or the table itself, is not the one the engine's run made or proved; and `shadow-lock-lost`, `shadow-lock-held-elsewhere`, and `shadow-lock-unconfirmed` when the table's lock is lost or cannot be confirmed mid-discard. A script that meets a cause it does not know treats it as a refusal to read by hand |
@@ -1804,6 +1904,8 @@ removed, or changes meaning.
 | `publication` | The publication dropped, `""` when none was |
 | `write_fence` | True when the write fence was taken off the table |
 | `publication_left` | On a `stopped` discard, the publication left in place after no replication slot of its name remained (the slot is gone, whether this discard dropped it or it was gone already); `""` otherwise |
+| `publication_refused` | On a `refused` discard whose cause is `resume-publication-foreign`, the publication it would not drop, for `DROP PUBLICATION` by hand before running `discard` again; `""` otherwise |
+| `source_replaced` | True when the stopped live run's source had been dropped and a table made under its name: no relation bears the source OID its checkpoint row records, so the publication the source's drop emptied is taken with the slot. The shadow this discard drops may have held the only copy of the old table's rows; false otherwise |
 
 stdout is empty, with exit 1, when the command failed before it dropped
 anything and was not refused:
@@ -1829,7 +1931,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 61,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 65,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

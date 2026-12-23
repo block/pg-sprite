@@ -66,6 +66,7 @@ func TestEveryRefusalCauseNamesItsInvariant(t *testing.T) {
 		CauseCopyChunksInFlight:       "LK-3",
 		CauseCopyConversionDrift:      "CO-9",
 		CauseCopyChunkUnknown:         "ST-6",
+		CauseShadowPartitionLocal:     "ST-5",
 	}
 	assert.Len(t, RefusalCauses(), len(want), "every registered cause has an expected invariant")
 	for _, cause := range RefusalCauses() {
@@ -111,6 +112,7 @@ func TestEveryRefusalCauseNamesItsClass(t *testing.T) {
 		CauseIndexInvalid:             refusal.ClassEnvironmental,
 		CauseNameTaken:                refusal.ClassEnvironmental,
 		CauseSwapMismatch:             refusal.ClassInvariantViolation,
+		CauseShadowPartitionLocal:     refusal.ClassCapabilityBoundary,
 		CauseOutcomeAmbiguous:         refusal.ClassEnvironmental,
 		CauseResumeTerminal:           refusal.ClassInvariantViolation,
 		CauseResumeCutover:            refusal.ClassInvariantViolation,

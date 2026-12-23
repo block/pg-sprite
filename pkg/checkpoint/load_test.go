@@ -206,6 +206,7 @@ func storedRow() fakeRow {
 		pgtype.Int8{Int64: 1000, Valid: true}, "16/B374D848", wantFP.Source, wantFP.Target, "copying", stampedAt,
 		[]byte(`{"shadow_table": "_pgsprite_orders_new"}`),
 		pgtype.Text{String: "ALTER TABLE app.orders ALTER COLUMN id TYPE bigint", Valid: true},
+		[]byte(nil),
 	}}
 }
 

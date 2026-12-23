@@ -53,8 +53,9 @@ func TestRetypeSwapRefusesATableNameThatNowNamesAnotherTable(t *testing.T) {
 
 // The partitioned index the copies were built for was dropped, so no
 // partitioned index reads code any more. The swap refuses, since the copies
-// no longer stand for the indexes the statement would rebuild, and the
-// column keeps its type.
+// no longer stand for the indexes the statement would rebuild, naming the
+// index lost by the name the copies were built for, and the column keeps
+// its type.
 func TestRetypeSwapRefusesAPartitionedIndexDroppedSinceTheCopies(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
@@ -64,10 +65,10 @@ func TestRetypeSwapRefusesAPartitionedIndexDroppedSinceTheCopies(t *testing.T) {
 		root := f.retypeIndexes(t, "events")["events_code_day_key"]
 		f.exec(t, `DROP INDEX %[1]s.events_code_day_key`)
 
-		err = f.swapAttempt(t, f.pool, root.oid, copies)
+		err = f.swapCodeKeyCopies(t, `ALTER TABLE %[1]s.events ALTER COLUMN code TYPE varchar(20)`, root, copies)
 
-		require.ErrorIs(t, err, errRetypeTreeChanged)
-		assert.Contains(t, err.Error(), "the copies were built for")
+		require.ErrorIs(t, err, ErrRetypeTreeChanged)
+		assert.Contains(t, err.Error(), fmt.Sprintf(`lost ["%s.events_code_day_key"]`, f.schema))
 		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
 	})
 }
@@ -90,7 +91,7 @@ func TestRetypeSwapRefusesACopyWhosePartitionLeftTheTree(t *testing.T) {
 
 		err = f.swapAttempt(t, f.pool, root.oid, copies)
 
-		require.ErrorIs(t, err, errRetypeTreeChanged)
+		require.ErrorIs(t, err, ErrRetypeTreeChanged)
 		assert.Contains(t, err.Error(), "is no longer under")
 		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
 		assert.Equal(t, root.oid, f.retypeIndexes(t, "events")["events_code_day_key"].oid, "the partitioned index was not dropped")
@@ -115,7 +116,7 @@ func TestRetypeSwapRefusesAPartitionedIndexNoLongerValid(t *testing.T) {
 
 		err = f.swapAttempt(t, f.pool, root.oid, copies)
 
-		require.ErrorIs(t, err, errRetypeTreeChanged)
+		require.ErrorIs(t, err, ErrRetypeTreeChanged)
 		assert.Contains(t, err.Error(), "is no longer valid")
 		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
 		assert.Equal(t, root.oid, f.retypeIndexes(t, "events")["events_code_day_key"].oid, "the partitioned index was not dropped")
@@ -138,7 +139,7 @@ func TestRetypeSwapRefusesALeafIndexMovedToATablespace(t *testing.T) {
 
 		err = f.swapAttempt(t, f.pool, root.oid, copies)
 
-		require.ErrorIs(t, err, errRetypeIndexShape)
+		require.ErrorIs(t, err, ErrRetypeIndexShape)
 		assert.Contains(t, err.Error(), "is in a tablespace of its own")
 		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
 		assert.Equal(t, root.oid, f.retypeIndexes(t, "events")["events_code_day_key"].oid, "the partitioned index was not dropped")
