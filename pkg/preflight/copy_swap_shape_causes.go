@@ -29,9 +29,10 @@ const anotherWay = "make this change another way"
 // scope, at most one per cause, or none when the shape is supported.
 // Whole-table facts are decided before key and dependent facts, so the
 // first cause, the one a single-cause consumer reads, is the one that needs
-// the largest change. The replica identity is decided last: a NOTHING
-// identity is the one environmental cause, so it leads, and sets the
-// verdict's class, only when no capability boundary refuses the table too.
+// the largest change. The environmental causes, a partition another role
+// owns and a NOTHING replica identity, are decided last, so one leads, and
+// sets the verdict's class, only when no capability boundary refuses the
+// table too.
 func refuseCopySwapShape(f copySwapShapeFacts) []CopySwapShapeCause {
 	// INV: RF-1, RF-2 — every decider runs, and any cause refuses the
 	// table; reporting them all changes what is said, not what is admitted.
@@ -43,7 +44,6 @@ func refuseCopySwapShape(f copySwapShapeFacts) []CopySwapShapeCause {
 		refusePartitionTarget,
 		refuseForeignPartitions,
 		refuseOtherSchemaPartitions,
-		refusePartitionOwners,
 		refusePrimaryKey,
 		refuseForeignKeys,
 		refuseTriggers,
@@ -52,6 +52,7 @@ func refuseCopySwapShape(f copySwapShapeFacts) []CopySwapShapeCause {
 		refuseSubscriptions,
 		refuseDependents,
 		refuseReplicaIdentityIndex,
+		refusePartitionOwners,
 		refuseReplicaIdentity,
 	} {
 		if cause, refused := decide(f); refused {
@@ -166,8 +167,9 @@ func refusePartitionOwners(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 		Cause: CopySwapCausePartitionOwner,
 		Detail: fmt.Sprintf("%s by another role than the table's owner: %s",
 			counted(n, "partition is owned", "partitions are owned"), strings.Join(f.otherOwnerPartitions, ", ")),
-		NextStep: "copy-and-swap copies a tree as the table's owner, and the tree it swaps in has that one owner; " +
-			"make the table's owner the owner of " + pick(n, "that partition", "those partitions") + " with ALTER TABLE ... OWNER TO, or " + anotherWay,
+		NextStep: "a tree copy-and-swap would copy as the table's owner and swap in a tree with that one owner, and doesn't run yet; " +
+			"making the table's owner the owner of " + pick(n, "that partition", "those partitions") + " with ALTER TABLE ... OWNER TO " +
+			"is a prerequisite for it, not a way to run it today, so " + anotherWay,
 	}, true
 }
 
