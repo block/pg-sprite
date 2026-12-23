@@ -156,6 +156,46 @@ func TestCheckCopySwapTreeRefusesAPartitionAnotherRoleOwns(t *testing.T) {
 	assert.NoError(t, err, "the same tree is admitted once the root's owner owns every partition")
 }
 
+// A partition left by a DETACH PARTITION ... CONCURRENTLY that did not finish
+// is refused, named with its parent: the tree no longer reads its rows, so
+// the shadow tree would leave it out and the swap would leave it under the
+// old tree, which the run could then not drop. The detach is cancelled by
+// its statement timeout while a repeatable-read reader of the tree holds a
+// snapshot it must wait out. The operator finishes it, and the tree without
+// that partition is admitted; that FINALIZE succeeds proves the detach was
+// pending.
+func TestCheckCopySwapTreeRefusesAPartitionWithADetachPending(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.createEventsTree(t)
+	reader, err := f.pool.BeginTx(t.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	require.NoError(t, err)
+	_, err = reader.Exec(t.Context(), `SELECT count(*) FROM `+f.schema+`.events`)
+	require.NoError(t, err)
+	conn, err := f.pool.Acquire(t.Context())
+	require.NoError(t, err)
+	_, err = conn.Exec(t.Context(), `SET statement_timeout = '500ms'`)
+	require.NoError(t, err)
+	_, err = conn.Exec(t.Context(), `ALTER TABLE `+f.schema+`.events_high DETACH PARTITION `+f.schema+`.events_high_b CONCURRENTLY`)
+	require.Error(t, err, "the detach waits out the reader's snapshot and is cancelled")
+	_, err = conn.Exec(t.Context(), `RESET statement_timeout`)
+	require.NoError(t, err)
+	conn.Release()
+	require.NoError(t, reader.Rollback(t.Context()))
+
+	_, err = f.checkTree(t, "events", unlimitedDisk)
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr)
+	assert.Equal(t, preflight.CopySwapCausePartitionDetachPending, shapeErr.Cause)
+	assert.Equal(t, "1 partition was left by a DETACH PARTITION ... CONCURRENTLY that did not finish: "+
+		f.schema+".events_high_b of "+f.schema+".events_high; ALTER TABLE parent DETACH PARTITION partition FINALIZE finishes it",
+		shapeErr.Detail)
+	require.Len(t, shapeErr.Causes, 1)
+
+	f.exec(t, `ALTER TABLE %[1]s.events_high DETACH PARTITION %[1]s.events_high_b FINALIZE`)
+	_, err = f.checkTree(t, "events", unlimitedDisk)
+	assert.NoError(t, err, "the tree is admitted once the detach is finished")
+}
+
 // The leaf ceiling counts the leaves that hold rows, at every depth, and not
 // the sub-partitioned events_high between them: the events tree has four
 // partitions and three leaves (events_low, events_high_a, events_high_b), so

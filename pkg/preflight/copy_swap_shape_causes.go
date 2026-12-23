@@ -42,6 +42,7 @@ func refuseCopySwapShape(f copySwapShapeFacts) []CopySwapShapeCause {
 		refuseForeignPartitions,
 		refuseOtherSchemaPartitions,
 		refusePartitionOwners,
+		refuseDetachPendingPartitions,
 		refusePrimaryKey,
 		refuseForeignKeys,
 		refuseTriggers,
@@ -169,6 +170,28 @@ func refusePartitionOwners(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 			counted(n, "partition is owned", "partitions are owned"), strings.Join(f.otherOwnerPartitions, ", ")),
 		NextStep: "copy-and-swap copies a tree as the table's owner, and the tree it swaps in has that one owner; " +
 			"make the table's owner the owner of " + pick(n, "that partition", "those partitions") + " with ALTER TABLE ... OWNER TO, or " + anotherWay,
+	}, true
+}
+
+// refuseDetachPendingPartitions refuses a tree with a partition left by a
+// DETACH PARTITION ... CONCURRENTLY that did not finish. PostgreSQL keeps
+// such a partition under its parent with its bound, but the tree no longer
+// reads or writes its rows, so the shadow tree is built without it and the
+// swap leaves it under the old tree, whose drop then refuses to drop the
+// table being detached. The detail names the statement that finishes each
+// detach; the next step names none, since a next step never asks the
+// operator to detach anything.
+func refuseDetachPendingPartitions(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	n := len(f.detachPendingPartitions)
+	if n == 0 {
+		return CopySwapShapeCause{}, false
+	}
+	return CopySwapShapeCause{
+		Cause: CopySwapCausePartitionDetachPending,
+		Detail: fmt.Sprintf("%s left by a DETACH PARTITION ... CONCURRENTLY that did not finish: %s; ALTER TABLE parent DETACH PARTITION partition FINALIZE finishes it",
+			counted(n, "partition was", "partitions were"), strings.Join(f.detachPendingPartitions, ", ")),
+		NextStep: "the tree no longer reads " + pick(n, "that partition's", "those partitions'") + " rows, so copy-and-swap won't copy " +
+			pick(n, "it", "them") + "; finish the operation the detail names, then run the schema change again, or " + anotherWay,
 	}, true
 }
 

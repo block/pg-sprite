@@ -37,6 +37,11 @@ type copySwapPartitionFacts struct {
 	// leaves counts the ordinary-table partitions, at any depth: the leaves
 	// the route copies one by one.
 	leaves int64
+	// detachPending names each partition, at any depth, whose DETACH
+	// PARTITION ... CONCURRENTLY did not finish, as "schema.partition of
+	// schema.parent". It is read from pg_inherits, which keeps such a
+	// partition with inhdetachpending set.
+	detachPending []string
 }
 
 // gatherCopySwapPartitionFacts reads the partition facts of the tree rooted
@@ -137,11 +142,25 @@ func gatherCopySwapPartitionFacts(ctx context.Context, db rowQuerier, rootOID ui
 		       (SELECT COALESCE(pg_catalog.array_agg(pg_catalog.concat(parts.name, ' owned by ', pg_catalog.pg_get_userbyid(parts.relowner)) ORDER BY parts.name), '{}')
 		          FROM parts
 		         WHERE parts.relowner OPERATOR(pg_catalog.<>) (SELECT root.relowner FROM pg_catalog.pg_class root WHERE root.oid OPERATOR(pg_catalog.=) $1::pg_catalog.oid)),
-		       (SELECT pg_catalog.count(*) FROM parts WHERE parts.relkind OPERATOR(pg_catalog.=) 'r')`
+		       (SELECT pg_catalog.count(*) FROM parts WHERE parts.relkind OPERATOR(pg_catalog.=) 'r'),
+		       (WITH RECURSIVE below(child, parent, pending) AS (
+		            SELECT i.inhrelid, i.inhparent, i.inhdetachpending
+		              FROM pg_catalog.pg_inherits i WHERE i.inhparent OPERATOR(pg_catalog.=) $1::pg_catalog.oid
+		            UNION ALL
+		            SELECT i.inhrelid, i.inhparent, i.inhdetachpending
+		              FROM pg_catalog.pg_inherits i JOIN below ON i.inhparent OPERATOR(pg_catalog.=) below.child
+		        )
+		        SELECT COALESCE(pg_catalog.array_agg(pg_catalog.concat(cn.nspname, '.', c.relname, ' of ', pn.nspname, '.', p.relname) ORDER BY cn.nspname, c.relname), '{}')
+		          FROM below
+		          JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) below.child
+		          JOIN pg_catalog.pg_namespace cn ON cn.oid OPERATOR(pg_catalog.=) c.relnamespace
+		          JOIN pg_catalog.pg_class p ON p.oid OPERATOR(pg_catalog.=) below.parent
+		          JOIN pg_catalog.pg_namespace pn ON pn.oid OPERATOR(pg_catalog.=) p.relnamespace
+		         WHERE below.pending)`
 	var p copySwapPartitionFacts
 	err := db.QueryRow(ctx, q, rootOID, EngineSchema).Scan(
 		&p.triggers, &p.rules, &p.foreignKeysOut, &p.foreignKeysIn, &p.dependentViews, &p.publications, &p.subscriptions, &p.dependents,
-		&p.identityNothing, &p.identityIndexes, &p.unlogged, &p.forceRLS, &p.otherOwner, &p.leaves)
+		&p.identityNothing, &p.identityIndexes, &p.unlogged, &p.forceRLS, &p.otherOwner, &p.leaves, &p.detachPending)
 	if err != nil {
 		return copySwapPartitionFacts{}, fmt.Errorf("read partition facts: %w", err)
 	}
@@ -166,6 +185,7 @@ func (f *copySwapShapeFacts) addPartitionFacts(p copySwapPartitionFacts) {
 	f.unloggedPartitions = p.unlogged
 	f.forceRLSPartitions = p.forceRLS
 	f.otherOwnerPartitions = p.otherOwner
+	f.detachPendingPartitions = p.detachPending
 	f.leafPartitions = p.leaves
 }
 

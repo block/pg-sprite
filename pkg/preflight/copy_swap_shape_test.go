@@ -49,6 +49,10 @@ func TestRefuseCopySwapShapeRaisesEveryEnumeratedCause(t *testing.T) {
 			f.relkind = "p"
 			f.otherOwnerPartitions = []string{"public.events_2025 owned by archiver"}
 		},
+		CopySwapCausePartitionDetachPending: func(f *copySwapShapeFacts) {
+			f.relkind = "p"
+			f.detachPendingPartitions = []string{"public.events_2024 of public.events"}
+		},
 		CopySwapCausePKUnsupported:      func(f *copySwapShapeFacts) { f.pkType = "uuid" },
 		CopySwapCauseReplicaIdentity:    func(f *copySwapShapeFacts) { f.replicaIdentity = "n" },
 		CopySwapCauseForeignKeys:        func(f *copySwapShapeFacts) { f.foreignKeysIn = []string{"lines_order_fk on public.lines"} },
@@ -285,6 +289,7 @@ func TestEveryCopySwapRefusalCauseNamesItsClass(t *testing.T) {
 		CopySwapCausePartitionForeign:           refusal.ClassByDesign,
 		CopySwapCausePartitionSchema:            refusal.ClassCapabilityBoundary,
 		CopySwapCausePartitionOwner:             refusal.ClassEnvironmental,
+		CopySwapCausePartitionDetachPending:     refusal.ClassEnvironmental,
 		CopySwapCausePartitionCount:             refusal.ClassEnvironmental,
 		CopySwapCauseUnlogged:                   refusal.ClassCapabilityBoundary,
 		CopySwapCauseForceRLS:                   refusal.ClassCapabilityBoundary,

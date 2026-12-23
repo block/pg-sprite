@@ -73,6 +73,13 @@ const (
 	// as the table's owner, and the shadow tree the swap puts in its place
 	// is owned by that one role.
 	CopySwapCausePartitionOwner CopySwapRefusalCause = "copy-and-swap-partition-owner"
+	// CopySwapCausePartitionDetachPending means a partition under the
+	// table, at any depth, was left by a DETACH PARTITION ... CONCURRENTLY
+	// that did not finish. The tree no longer reads or writes its rows, so
+	// the shadow tree is built without it and the swap leaves it under the
+	// old tree, whose drop then refuses to drop the table being detached:
+	// the run would copy the whole tree only to stop at its last step.
+	CopySwapCausePartitionDetachPending CopySwapRefusalCause = "copy-and-swap-partition-detach-pending"
 	// CopySwapCausePartitionCount means a tree's root has more leaf
 	// partitions than the run's ceiling (CopySwapEnvironment.MaxPartitions)
 	// admits. Every leaf takes a copy, a checksum pass, and renames that the
@@ -128,6 +135,7 @@ func CopySwapRefusalCauses() []CopySwapRefusalCause {
 		CopySwapCausePartitionForeign,
 		CopySwapCausePartitionSchema,
 		CopySwapCausePartitionOwner,
+		CopySwapCausePartitionDetachPending,
 		CopySwapCausePartitionCount,
 		CopySwapCauseUnlogged,
 		CopySwapCauseForceRLS,
@@ -149,7 +157,8 @@ func CopySwapRefusalCauses() []CopySwapRefusalCause {
 // headroom, a short or unmeasured volume — are environmental: the same table
 // is admitted once state outside the engine changes, and no engine release
 // is waited on. So is a partition another role owns: the operator gives it to
-// the table's owner. So is a tree with more leaves than the run's ceiling:
+// the table's owner. So is a partition whose detach did not finish: the
+// operator finishes it. So is a tree with more leaves than the run's ceiling:
 // the ceiling is the caller's size policy, raised to admit the same tree.
 // Every other shape cause is a capability boundary: a wider key
 // family, an index replica identity other decoders may rely on, an OID-bound
@@ -163,6 +172,7 @@ func (c CopySwapRefusalCause) Class() refusal.Class {
 	switch c {
 	case CopySwapCauseReplicaIdentity,
 		CopySwapCausePartitionOwner,
+		CopySwapCausePartitionDetachPending,
 		CopySwapCausePartitionCount,
 		CopySwapCauseLogicalDecodingUnavailable,
 		CopySwapCauseSlotCollision,
@@ -302,6 +312,10 @@ type copySwapShapeFacts struct {
 	// that another role than the root owns, each as "schema.partition owned
 	// by role"; empty for every other table.
 	otherOwnerPartitions []string
+	// detachPendingPartitions names a tree root's partitions, at any depth,
+	// whose DETACH PARTITION ... CONCURRENTLY did not finish, each as
+	// "schema.partition of schema.parent"; empty for every other table.
+	detachPendingPartitions []string
 	// leafPartitions counts a tree root's leaves, at any depth, that hold
 	// rows here: its ordinary tables, not a partitioned or a foreign
 	// partition. Zero for every other table.
