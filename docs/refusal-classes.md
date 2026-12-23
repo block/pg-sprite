@@ -196,7 +196,16 @@ shadow (`CheckCopySwapOwnerUsage`, which `schemachange.Runner.Discard` runs befo
 anything). A shape
 refusal reports every shape cause the table has in one refusal: its `Cause` is the first the
 check decides, in the order of the table below, and its `Causes` lists all of them, each with
-its detail, naming the objects behind it, and one next step. An
+its detail, naming the objects behind it, and one next step. For a partition tree's root, the
+causes also cover its partitions at every depth: an object defined on a partition itself (a
+trigger, rule, foreign key, view, publication, subscription, or dependent) is named with the
+partition it is on, and a leaf's `UNLOGGED`, and the replica identity or `FORCE ROW LEVEL
+SECURITY` of a partition at any level, leaf or partitioned, is judged as the root's is, naming
+the partition: PostgreSQL does not carry either setting from a partitioned table to its
+partitions, so the replica identity next step names an `ALTER TABLE` for each table it is on.
+What PostgreSQL clones onto every partition from the
+root, such as a row trigger or a foreign key, is named once, as the root's; so is a foreign key
+from a partitioned table, which its partitions' clones do not repeat. An
 environment refusal also carries the typed `CopySwapSetting` the operator must change
 (`wal_level`, or `rds.logical_replication` where the server defines that parameter;
 `max_replication_slots` or `max_wal_senders`; none for disk), so an adapter never parses
@@ -252,7 +261,7 @@ consumer that acts on causes skips the advisory ones or shows them as a heads-up
 | `copy-and-swap-foreign-keys` | A foreign key references the table or leaves it | `capability-boundary` | An OID-bound dependent the rename swap would strand on the old table; re-pointing it is a planned capability. |
 | `copy-and-swap-triggers` | The table has a user trigger or a rewrite rule | `capability-boundary` | As above. |
 | `copy-and-swap-partitioned` | The table is a partitioned parent, a partition, or part of an inheritance tree | `capability-boundary` | The per-partition copy-and-swap flow is a planned capability. It stays the primary cause of every tree member, so the verdict's top-level `class` is `capability-boundary` even when a `by-design` tree cause below rides beside it: a consumer that routes a partitioned table on class reads `causes[]`, where a `by-design` cause means the tree never takes this route. A tree's refusal lists up to three tree-shape causes beside this one. |
-| `copy-and-swap-partition-target` | The table is a partition, at any depth; the detail names the root of its tree | `by-design` | A partition's shape is bound by its parent's partition key and the rows routed to it, so a partition tree is rebuilt from its root and never from one of its partitions; the next step names the root to make the change on. Reported beside `copy-and-swap-partitioned`, and followed by the two causes below when the root's tree has them, so the first refusal already says whether the root would be refused as well. |
+| `copy-and-swap-partition-target` | The table is a partition, at any depth; the detail names the root of its tree | `by-design` | A partition's shape is bound by its parent's partition key and the rows routed to it, so a partition tree is rebuilt from its root and never from one of its partitions; the detail names the root, and the next step points at another way, since the route refuses the root's tree too. Reported beside `copy-and-swap-partitioned`, and followed by the two causes below when the root's tree has them, so the first refusal already says whether the root would be refused as well. |
 | `copy-and-swap-partition-foreign` | A partition in the table's tree, read from its root at any depth, is a foreign table; the detail names each | `by-design` | Its rows live on another server, so the copy cannot write them into a shadow and the swap cannot rename the partition locally. Reported beside `copy-and-swap-partitioned`. |
 | `copy-and-swap-partition-schema` | A partition in the table's tree, read from its root at any depth, is in another schema than the root's; the detail names each | `capability-boundary` | The tree's shadow is built in the root's schema, which needs `CREATE` on that one schema; placing shadow partitions in other schemas is a later extension. Reported beside `copy-and-swap-partitioned`. |
 | `copy-and-swap-unlogged` | The table is UNLOGGED, while the shadow would be permanent | `capability-boundary` | Preserving persistence requires an explicit shadow-creation path. |

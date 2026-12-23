@@ -18,7 +18,7 @@ own `--block-writes`, `--free-disk`, `--slot-lag-ceiling`, and `--restart`, whic
 values the run with the same command line takes: a partitioned parent, a partition, or a
 member of an inheritance tree (cause
 `copy-and-swap-partitioned`, or `copy-and-swap-unlogged` or `copy-and-swap-force-rls` when the
-table is also UNLOGGED or forces row security), any other table shape the route does not
+table or a partition of it is also UNLOGGED or forces row security), any other table shape the route does not
 carry, a role without the route's privileges, a live run on a server without logical decoding
 (cause `copy-and-swap-logical-decoding-unavailable`), or a shadow that would not fit the
 declared free disk (cause `copy-and-swap-disk-headroom`). So the run's command line with
