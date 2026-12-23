@@ -120,19 +120,21 @@ func TestAttachedPartitionIgnoresOtherStatements(t *testing.T) {
 	}
 }
 
-// A partition key as pg_get_partkeydef prints it: columns by name, an
-// expression as the deparser renders its node, and an explicit COLLATE or
-// operator class flagged.
+// A partition key as pg_get_partkeydef prints it: columns by name, a plain
+// expression as the server printed it, even one the deparser cannot print
+// back as it parsed, such as an element of an array built from the row,
+// and an explicit COLLATE or operator class flagged.
 func TestPartitionKeyReadsColumnsAndExpressions(t *testing.T) {
-	strategy, elems, err := statement.PartitionKey(`RANGE (tenant_id, "Day", ((a + b)), lower(name), date_trunc('day'::text, ts))`)
+	strategy, elems, err := statement.PartitionKey(`RANGE (tenant_id, "Day", ((a + b)), lower(name), date_trunc('day'::text, ts), ((ARRAY[a, b])[1]))`)
 	require.NoError(t, err)
 	assert.Equal(t, statement.PartitionByRange, strategy)
 	assert.Equal(t, []statement.PartitionKeyElem{
 		{Column: "tenant_id"},
 		{Column: "Day"},
-		{Expression: "a + b"},
+		{Expression: "((a + b))"},
 		{Expression: "lower(name)"},
 		{Expression: "date_trunc('day'::text, ts)"},
+		{Expression: "((ARRAY[a, b])[1])"},
 	}, elems)
 
 	strategy, elems, err = statement.PartitionKey(`LIST (region COLLATE "C" text_pattern_ops)`)
