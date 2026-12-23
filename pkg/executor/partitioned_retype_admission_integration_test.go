@@ -49,6 +49,21 @@ func (f attachProofFixture) assertRefusedBeforeAnyCopy(t *testing.T, err error, 
 	assert.Zero(t, f.retypeCopyCount(t), "no copy was built")
 }
 
+// requireEventsRetypeRefused runs sql, with %[1]s for the schema, as a
+// retype of a fresh eventsRetypeTree, and asserts it is refused before any
+// copy is built, with detail in its message.
+func requireEventsRetypeRefused(t *testing.T, sql, detail string) {
+	t.Helper()
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsRetypeTree)
+
+		_, err := f.retype(t, sql)
+
+		f.assertRefusedBeforeAnyCopy(t, err, detail)
+	})
+}
+
 // A plain table's column is relabeled in place with its indexes by
 // PostgreSQL itself, so a plain table reaching the partitioned retype is a
 // routing mistake, refused as a broken invariant.
@@ -74,30 +89,49 @@ func TestRetypePartitionedColumnRefusesAPlainTable(t *testing.T) {
 // so the retype could not relabel it in place. It is refused before any
 // copy is built.
 func TestRetypePartitionedColumnRefusesAUsingClause(t *testing.T) {
-	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
-		f := newFixture(t)
-		f.exec(t, eventsRetypeTree)
-
-		_, err := f.retype(t, `
-			ALTER TABLE %[1]s.events
-				ALTER COLUMN code TYPE varchar(20) USING code::varchar(20)`)
-
-		f.assertRefusedBeforeAnyCopy(t, err, "without USING or ONLY")
-	})
+	requireEventsRetypeRefused(t, `
+		ALTER TABLE %[1]s.events
+			ALTER COLUMN code TYPE varchar(20) USING code::varchar(20)`,
+		"without USING or ONLY")
 }
 
 // ALTER TABLE ONLY on a partitioned table retypes no partition, which the
 // server refuses, so it is not a retype the copies could carry. It is
 // refused before any copy is built.
 func TestRetypePartitionedColumnRefusesOnly(t *testing.T) {
+	requireEventsRetypeRefused(t, `ALTER TABLE ONLY %[1]s.events ALTER COLUMN code TYPE varchar(20)`,
+		"without USING or ONLY")
+}
+
+// The retype copies the indexes of the table the preflight verified, so a
+// statement on any other table is a routing mistake, refused as a broken
+// ST-7 invariant before any copy is built, and neither table changes.
+func TestRetypePartitionedColumnRefusesAStatementOnAnotherTable(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
 		f.exec(t, eventsRetypeTree)
+		f.exec(t, `
+			CREATE TABLE %[1]s.other (
+				id bigint NOT NULL,
+				code varchar(10) NOT NULL
+			)`)
 
-		_, err := f.retype(t, `ALTER TABLE ONLY %[1]s.events ALTER COLUMN code TYPE varchar(20)`)
+		_, err := f.retype(t, `ALTER TABLE %[1]s.other ALTER COLUMN code TYPE varchar(20)`)
 
-		f.assertRefusedBeforeAnyCopy(t, err, "without USING or ONLY")
+		f.assertRefusedBeforeAnyCopy(t, err, "ST-7")
+		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "other", "code"))
 	})
+}
+
+// A statement that retypes a column and also adds one is not only column
+// retypes, which is all the copies carry, so it is refused before any copy
+// is built.
+func TestRetypePartitionedColumnRefusesAStatementThatAlsoAddsAColumn(t *testing.T) {
+	requireEventsRetypeRefused(t, `
+		ALTER TABLE %[1]s.events
+			ALTER COLUMN code TYPE varchar(20),
+			ADD COLUMN extra int`,
+		"is not only column retypes")
 }
 
 // A pool of one connection cannot hold a copy's build session and its

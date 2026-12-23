@@ -153,8 +153,9 @@ func carriableRetypeTrees(ctx context.Context, pool *pgxpool.Pool, st statement.
 // that reads one of the columns named in $2 as a key or in an expression or
 // predicate: the indexes a retype of those columns rebuilds. An index
 // attached under one of them is that one's to carry. A dropped column needs
-// no filter: dropping a column drops every index that reads it, so no
-// index's key or dependency names a dropped column.
+// no filter, for two reasons: dropping a column drops every index that reads
+// it, so no index's key or dependency names a dropped column, and the server
+// renames a dropped column's attname, so the name match never finds it.
 const retypeIndexRootsSQL = `
 		WITH RECURSIVE tree(relid) AS (
 			SELECT $1::pg_catalog.oid
