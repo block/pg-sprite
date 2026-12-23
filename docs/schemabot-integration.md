@@ -910,7 +910,8 @@ for a copy-and-swap the `copy`, a live run's `catch-up`, and the `checksum` pass
 engine-measured counters ([the contract](progress-report.md#obtaining-progress)). The tracker
 ends `finished` only for an executed outcome; a refusal or a failure ends it `failed`. Rows
 copied come from the tracker, not from the `OnCheckpoint` hook, whose rows carry a key
-position. `Options.Progress` replaces `Copier.Tracker`, and a policy that sets both is an
+position: the table-wide `Watermark`, or, for a run that copies a partition tree, each
+partition's frontier in `PartitionProgress` beside a zero `Watermark`. `Options.Progress` replaces `Copier.Tracker`, and a policy that sets both is an
 error before anything runs: a tracker reads one work source at a time, and the front door
 hands it the one the phase in progress owns. A tracker serves one call at a time.
 `rows_copied` counts this run's rows, rising monotonically, and
@@ -921,7 +922,8 @@ run — so a display treats `0` as unknown and a ratio over one as possible. The
 
 `OnCheckpoint` is called after every successful save of the checkpoint row with the row as
 written: `UpdatedAt` is zero (use the adapter's own clock for a save time), the
-`ShadowProof` bytes are shared with the run (treat a retained row as read-only), and the
+`ShadowProof` bytes and the `PartitionProgress` slice are shared with the run (treat a
+retained row as read-only), and the
 slot name, publication name, and applied LSN are PostgreSQL's, to be mapped into generic
 metadata before the row reaches an engine-neutral record. A live run that reconciles a lost
 slot writes its `reconciling` marker and the resumed row straight to the store, and the hook
