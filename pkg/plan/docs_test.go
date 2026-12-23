@@ -72,6 +72,9 @@ func TestDocExamplesMatchPipelineOutput(t *testing.T) {
 		alter.Statements = append(alter.Statements, ps)
 	}
 	alter.Fingerprint = plan.Fingerprint(alter.Statements)
+	// The dropped column changes the table's row type, which the alter dry
+	// run reports (schemadiff.AlterRowTypeAdvisories).
+	alter.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "legacy_status", Change: schemadiff.ColumnDropped}}
 
 	diff := plan.NewReport(plan.SourceDiff)
 	diff.Schema, diff.Table, diff.ServerVersion = "app", "orders", "16.4"

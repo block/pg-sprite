@@ -78,16 +78,31 @@ func TestAttachKeyColumnFromFailsClosedOnACollateWithNoCatalogCollation(t *testi
 	require.ErrorIs(t, err, ErrInvariantViolation)
 }
 
-// A key expression that names a COLLATE or an operator class is refused:
-// its printed text is not cut from the key, so there is no expression for
-// the proof to compare.
-func TestAttachKeyColumnFromRefusesAnExpressionWithACollateOrOperatorClass(t *testing.T) {
-	row := attachKeyColumnRow{attnum: 0, typeSQL: "text", baseTypeSQL: "text", collatable: true, collationSchema: "pg_catalog", collation: "C"}
+// A key expression the printed key names COLLATE "C" for compares as a
+// column with the same clause does: cast to its operator class's input type
+// under the collation the catalog records, while its IS NOT NULL terms keep
+// the bare expression. One that names only an operator class compares as
+// itself; the class decides its operators, not how the key is written.
+func TestAttachKeyColumnFromProvesAnExpressionWithACollateOrOperatorClass(t *testing.T) {
+	row := attachKeyColumnRow{attnum: 0, typeSQL: "text", baseTypeSQL: "text", collatable: true, relabeled: true, collationSchema: "pg_catalog", collation: "C", opcintypeSQL: "text"}
 
-	for _, elem := range []statement.PartitionKeyElem{{Collated: true}, {OpClass: true}} {
-		_, err := attachKeyColumnFrom(row, elem)
-		require.ErrorIs(t, err, errAttachBoundUnprovable)
-	}
+	col, err := attachKeyColumnFrom(row, statement.PartitionKeyElem{Expression: "lower(word)", Collated: true})
+	require.NoError(t, err)
+	assert.Equal(t, `(lower(word))`, col.expr)
+	assert.Equal(t, `CAST((lower(word)) AS text) COLLATE "pg_catalog"."C"`, col.compared)
+
+	col, err = attachKeyColumnFrom(row, statement.PartitionKeyElem{Expression: "lower(path)", OpClass: true})
+	require.NoError(t, err)
+	assert.Equal(t, `(lower(path))`, col.compared)
+}
+
+// A key expression the printed key names a COLLATE for, where the catalog
+// records no collation, fails closed as a column key does.
+func TestAttachKeyColumnFromFailsClosedOnAnExpressionCollateWithNoCatalogCollation(t *testing.T) {
+	row := attachKeyColumnRow{attnum: 0, typeSQL: "integer", baseTypeSQL: "integer", relabeled: true}
+
+	_, err := attachKeyColumnFrom(row, statement.PartitionKeyElem{Expression: "a + b", Collated: true})
+	require.ErrorIs(t, err, ErrInvariantViolation)
 }
 
 // A domain over a composite type is refused as a composite key is, because

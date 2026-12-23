@@ -27,7 +27,8 @@ type copySwapShape struct {
 
 // CopySwapShape proves that a table has the shape the copy-and-swap route
 // supports and that the connected role holds the copy-and-swap tier against
-// it. It is minted only by CheckCopySwapShape and is the sole admission to
+// it. It is minted only by CheckCopySwapShape, or by CheckCopySwapTree for
+// a tree root, and is the sole admission to
 // CheckCopySwapEnvironment, which mints the CopySwapTarget every writing
 // step requires: the three checks cannot be reordered or skipped by type.
 // The role proof's replication bit lives here, not on the shared facts, so
@@ -109,5 +110,6 @@ func (s copySwapShape) OwnerRole() string { return s.ownerRole }
 // refuses one.
 func (s copySwapShape) Tree() bool { return s.tree }
 
-// zero reports whether the shape was never minted by CheckCopySwapShape.
+// zero reports whether the shape was never minted by CheckCopySwapShape or
+// CheckCopySwapTree.
 func (s copySwapShape) zero() bool { return s.table == "" || s.oid == 0 }

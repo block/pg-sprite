@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -42,6 +43,54 @@ func TestOnlineAttachRefusalClassifiesTheUpfrontStops(t *testing.T) {
 
 	_, ok = onlineAttachRefusal(fmt.Errorf("attach: %w", dbconn.ErrTableLockLost))
 	assert.False(t, ok, "a stop after the attach began is a failed verdict, not a refusal")
+}
+
+// An ATTACH that PostgreSQL scanned, because it did not take a proof as
+// implying the bound, still attached the table: the executed verdict
+// carries which scan ran, in the executor's tokens, under attach_scans. A
+// run that found the table attached ran no ATTACH and carries none.
+func TestOnlineAttachVerdictCarriesTheScansOfTheAttach(t *testing.T) {
+	rep := executor.AttachPartitionReport{
+		ParentSchema: "app", Parent: "events", Schema: "app", Table: "events_2026",
+		Bound:       "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+		Attached:    true,
+		TableScan:   executor.AttachScanNotSkipped,
+		DefaultScan: executor.AttachScanSkipped,
+	}
+	v := verdict.Verdict{Outcome: verdict.OutcomeExecuted, Statement: eventsAttach2026, AttachScans: attachScans(rep)}
+	out, err := v.JSON()
+	require.NoError(t, err)
+	var decoded struct {
+		AttachScans map[string]string `json:"attach_scans"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &decoded))
+	assert.Equal(t, map[string]string{"table": "not-skipped", "default_partition": "skipped"}, decoded.AttachScans)
+
+	rep.Attached, rep.TableScan, rep.DefaultScan = false, "", ""
+	assert.Nil(t, attachScans(rep))
+}
+
+// The executed verdict's detail names each table the ATTACH scanned under
+// ACCESS EXCLUSIVE, and says nothing was scanned when the server skipped
+// both scans.
+func TestOnlineAttachDetailNamesTheTablesTheAttachScanned(t *testing.T) {
+	rep := executor.AttachPartitionReport{
+		Schema: "app", Table: "events_2026", Attached: true,
+		TableScan: executor.AttachScanSkipped, DefaultScan: executor.AttachScanSkipped,
+	}
+	assert.Equal(t, "in one brief transaction that scanned and built nothing", attachTransactionDetail(rep))
+
+	rep.TableScan = executor.AttachScanNotSkipped
+	assert.Equal(t, "in one brief transaction that built nothing but may have scanned app.events_2026 under ACCESS EXCLUSIVE, "+
+		"because PostgreSQL did not confirm it took the proof CHECK as implying the bound", attachTransactionDetail(rep))
+
+	rep.TableScan, rep.DefaultScan = executor.AttachScanSkipped, executor.AttachScanNotSkipped
+	assert.Equal(t, "in one brief transaction that built nothing but may have scanned the DEFAULT partition under ACCESS EXCLUSIVE, "+
+		"because PostgreSQL did not confirm it took the proof CHECK as implying the bound", attachTransactionDetail(rep))
+
+	rep.TableScan = executor.AttachScanNotSkipped
+	assert.Equal(t, "in one brief transaction that built nothing but may have scanned app.events_2026 and the DEFAULT partition under ACCESS EXCLUSIVE, "+
+		"because PostgreSQL did not confirm it took the proof CHECK as implying the bound", attachTransactionDetail(rep))
 }
 
 // A table lock the session cannot confirm was never taken, so the failed
