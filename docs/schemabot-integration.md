@@ -1150,7 +1150,7 @@ pool's own settings play no part, and the session is one connection beyond the p
 length of that transaction. The report errs toward `not-skipped`: for a partitioned table the
 server names each partition it skipped rather than the table, unqualified, so a partitioned
 table whose partitions were skipped one by one, or that shares its name with a partition below
-it, reads as scanned. The executed verdict carries the same under `attach_scans`:
+it, reads as `not-skipped`, which means the server did not confirm the skip, not that it scanned. The executed verdict carries the same under `attach_scans`:
 `{"table": "skipped", "default_partition": "no-default-partition"}`, both fields always present,
 absent when no `ATTACH` ran. A host that records whether an attach blocked reads it there; a
 `not-skipped` is not a failure, since the table is attached. `migrate.Run` routes a lone

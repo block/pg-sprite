@@ -47,6 +47,14 @@ func TestAttachNoticesKeepAtMostTwoOfEachKind(t *testing.T) {
 	}, collected.all())
 	assert.Equal(t, AttachScanNotSkipped, attachScanOf(collected.all(), attachTableImpliedPrefix, "orders_2027_0"))
 	assert.Equal(t, AttachScanSkipped, attachScanOf(collected.all(), attachDefaultImpliedPrefix, "orders_default"))
+
+	// The DEFAULT kind keeps its own count: the table flood has not used up
+	// its second place, and its own flood stops after it.
+	for i := range 3 {
+		collected.add(nil, &pgconn.Notice{Message: fmt.Sprintf(`updated partition constraint for default partition "orders_default_%d" is implied by existing constraints`, i)})
+	}
+	assert.Len(t, collected.all(), 4)
+	assert.Equal(t, `updated partition constraint for default partition "orders_default_0" is implied by existing constraints`, collected.all()[3])
 }
 
 // The scan facts the server records override the notices: a table with no

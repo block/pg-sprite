@@ -206,7 +206,9 @@ func collectAttachNotices(ctx context.Context, pool *pgxpool.Pool, attempt func(
 	}
 	defer func() {
 		// The close outlives a stopped run, bounded as every other cleanup
-		// is, so a wedged socket cannot hold the run open.
+		// is, so a wedged socket cannot hold the run open. Over TLS the
+		// bound is sessionCleanupTimeout plus crypto/tls's own wait to send
+		// close_notify, which fails the close with an error.
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
 		defer cancel()
 		if closeErr := conn.Close(closeCtx); closeErr != nil {

@@ -116,7 +116,11 @@ func TestCollectAttachNoticesClosesAStalledSessionWithinTheCleanupBound(t *testi
 	}()
 
 	select {
-	case <-done:
+	case err := <-done:
+		require.NoError(t, err, "pgx drops the Terminate write's timeout, so a close that times out is not an error")
+		// At least the bound: the close outlives the cancelled caller, so
+		// a close context taken from that caller would return at once.
+		require.GreaterOrEqual(t, time.Since(start), sessionCleanupTimeout)
 		require.Less(t, time.Since(start), sessionCleanupTimeout+2*time.Second)
 	case <-time.After(sessionCleanupTimeout + 5*time.Second):
 		t.Fatalf("the attach's session did not close within %s of a stalled socket", sessionCleanupTimeout)

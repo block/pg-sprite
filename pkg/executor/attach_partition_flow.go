@@ -174,9 +174,10 @@ type AttachPartitionReport struct {
 	Attached bool `json:"attached"`
 	// TableScan says whether the ATTACH this run ran read the table's rows
 	// under ACCESS EXCLUSIVE: AttachScanSkipped when it did not, and
-	// AttachScanNotSkipped when the server did not take the table's proof
-	// CHECK as implying the bound and checked the rows, or its partitions'
-	// rows. The attach goes on either way. Set only when Attached.
+	// AttachScanNotSkipped when the server did not confirm it took the
+	// table's proof CHECK as implying the bound, so it may have checked the
+	// rows, or its partitions' rows. The attach goes on either way. Set only
+	// when Attached.
 	TableScan AttachScan `json:"table_scan,omitempty"`
 	// DefaultScan says the same of the parent's DEFAULT partition and its
 	// proof, or is AttachScanNoDefaultPartition when there is no DEFAULT
