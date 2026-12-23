@@ -273,6 +273,7 @@ func TestNoNextStepSuggestsDroppingADependent(t *testing.T) {
 	f.foreignPartitions = []string{"public.orders_archive"}
 	f.otherSchemaPartitions = []string{"archive.orders_2025"}
 	f.otherOwnerPartitions = []string{"public.orders_2025 owned by archiver"}
+	f.detachPendingPartitions = []string{"public.orders_2024 of public.orders"}
 	causes := refuseCopySwapShape(f)
 	require.Len(t, causes, len(CopySwapRefusalCauses())-len(environmentCauseRaisedBy)-len(treeCauseRaisedBy)-2,
 		"every shape cause but NOTHING, which an index identity excludes, and the partition target, which a root is not")
