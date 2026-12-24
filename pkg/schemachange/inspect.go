@@ -38,6 +38,15 @@ var ErrShadowNotFound = errors.New("shadow table not found")
 // whose default was stripped would silently insert nulls into its key. A
 // missing shadow is ErrShadowNotFound.
 func InspectShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, st statement.Statement, opts Options) (BuiltShadow, error) {
+	if target.Tree() {
+		return BuiltShadow{}, fmt.Errorf("%w: %s.%s is the root of a partition tree, whose shadow InspectShadowTree inspects", preflight.ErrCopySwapProofMismatch, target.Schema(), target.Table())
+	}
+	return inspectShadowFor(ctx, pool, lock, target, st, opts)
+}
+
+// inspectShadowFor is InspectShadow and InspectShadowTree past the check
+// that the proof is the kind each inspects.
+func inspectShadowFor(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, st statement.Statement, opts Options) (BuiltShadow, error) {
 	if err := opts.validate(); err != nil {
 		return BuiltShadow{}, err
 	}
@@ -79,7 +88,7 @@ func inspectShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLo
 		return BuiltShadow{}, err
 	}
 	// INV: ST-6
-	if err := preflight.RecheckCopySwapShape(ctx, tx, target); err != nil {
+	if err := recheckShape(ctx, tx, target); err != nil {
 		return BuiltShadow{}, fmt.Errorf("re-check copy-and-swap shape: %w", err)
 	}
 	oid, err := resolveRelation(ctx, tx, target.Schema(), target.Table())
@@ -93,7 +102,7 @@ func inspectShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLo
 	// The live owner, not the proof's: the shadow was created under the
 	// proof's owner, so an owner the source acquired since the proof is
 	// shape drift and is refused like any other.
-	shadowOID, err := resolveShadow(ctx, tx, target.Schema(), shadow, fidelity.Owner)
+	shadowOID, tree, err := resolveInspectedShadow(ctx, tx, target, fidelity.Owner)
 	if err != nil {
 		return BuiltShadow{}, err
 	}
@@ -150,7 +159,12 @@ func inspectShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLo
 	if err := tx.Commit(ctx); err != nil {
 		return BuiltShadow{}, fmt.Errorf("commit shadow inspection: %w", err)
 	}
-	return newBuiltShadow(target, shadow, oid, shadowOID, sourceModel, targetModel, identities, fidelity, shadowFidelity, carried, resolution)
+	built, err := newBuiltShadow(target, shadow, oid, shadowOID, sourceModel, targetModel, identities, fidelity, shadowFidelity, carried, resolution)
+	if err != nil {
+		return BuiltShadow{}, err
+	}
+	built.tree = tree
+	return built, nil
 }
 
 // resolveShadow returns the OID of the relation wearing the shadow's name,
@@ -158,6 +172,13 @@ func inspectShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLo
 // such a relation is not a shadow this engine built, and neither inspection
 // nor drop may treat it as one. No relation at all is ErrShadowNotFound.
 func resolveShadow(ctx context.Context, tx pgx.Tx, schema, shadow, owner string) (uint32, error) {
+	return resolveShadowKind(ctx, tx, schema, shadow, owner, relkindOrdinaryTable)
+}
+
+// resolveShadowKind is resolveShadow for a shadow of the given relkind: a
+// plain table's shadow is a plain table, and a tree root's a partitioned
+// table (shadowRelkind).
+func resolveShadowKind(ctx context.Context, tx pgx.Tx, schema, shadow, owner, wantRelkind string) (uint32, error) {
 	var oid uint32
 	var relkind, relOwner string
 	// INV: CO-9 — every catalog name is qualified, so a planted overload in a
@@ -173,7 +194,7 @@ func resolveShadow(ctx context.Context, tx pgx.Tx, schema, shadow, owner string)
 	if err != nil {
 		return 0, fmt.Errorf("resolve shadow %s.%s: %w", schema, shadow, err)
 	}
-	if relkind != relkindOrdinaryTable {
+	if relkind != wantRelkind {
 		// INV: ST-5
 		return 0, refuse(CauseForeignRelation, nil, "%s.%s is a relation of kind %q, not a shadow table", schema, shadow, relkind)
 	}
@@ -184,5 +205,18 @@ func resolveShadow(ctx context.Context, tx pgx.Tx, schema, shadow, owner string)
 	return oid, nil
 }
 
-// relkindOrdinaryTable is pg_class.relkind for a plain table.
-const relkindOrdinaryTable = "r"
+// relkindOrdinaryTable is pg_class.relkind for a plain table, and
+// relkindPartitionedTable for a partitioned one.
+const (
+	relkindOrdinaryTable    = "r"
+	relkindPartitionedTable = "p"
+)
+
+// shadowRelkind is the relkind of the shadow a proof's build creates: a
+// partitioned table for a tree root, a plain table otherwise.
+func shadowRelkind(tree bool) string {
+	if tree {
+		return relkindPartitionedTable
+	}
+	return relkindOrdinaryTable
+}
