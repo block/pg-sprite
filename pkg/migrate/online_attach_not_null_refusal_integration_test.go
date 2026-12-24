@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/pkg/migrate"
+	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -57,10 +58,47 @@ func TestRunRefusesAnAttachWhoseNotNullColumnNeedsAScan(t *testing.T) {
 	})
 }
 
+// The online create's resume takes an empty standalone table under the
+// name as it is, so a column of it the parent declares NOT NULL that the
+// attach cannot set NOT NULL without a scan is refused before the create
+// step is recorded: here a nullable composite column, whose IS NOT NULL is
+// the row test no CHECK can stand in for. The dry run and the run refuse it
+// alike, as a capability boundary, and the table is left standalone.
+func TestRunRefusesACreateOverAStandaloneTableWhoseNotNullColumnNeedsAScan(t *testing.T) {
+	withAttachServer(t, func(t *testing.T, newSchema func(t *testing.T) (*pgxpool.Pool, migrate.Options, string)) {
+		pool, opts, schema := newSchema(t)
+		_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+			CREATE TYPE %[1]s.pair AS (
+			    a int,
+			    b int
+			);
+			ALTER TABLE %[1]s.orders
+			    ADD COLUMN p %[1]s.pair NOT NULL;
+			CREATE TABLE %[1]s.orders_2028 (LIKE %[1]s.orders);
+			ALTER TABLE %[1]s.orders_2028
+			    ALTER COLUMN p DROP NOT NULL`, schema))
+		require.NoError(t, err)
+		sql := fmt.Sprintf(createOrders2028, schema)
+		created, ok, err := statement.CreatedPartition(sql)
+		require.NoError(t, err)
+		require.True(t, ok)
+
+		dry, refused, _, err := migrate.AdmitCreatePartitionCatalog(t.Context(), pool, parseOne(t, sql), parseOne(t, created.AttachSQL), opts)
+		require.NoError(t, err)
+		require.True(t, refused)
+		v, err := migrate.Run(t.Context(), pool, parseOne(t, sql), opts)
+		require.NoError(t, err)
+
+		requireRefusedAlike(t, dry, v)
+		assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+		assert.Empty(t, partitionBoundOf(t, pool, schema, "orders_2028"), "the table is still standalone")
+	})
+}
+
 // requireAttachRefusedUpFront asserts that the dry run's admission and the
-// run of attachOrders2027 both refuse it as an unsupported statement, of
-// the same class and with the same detail, and that orders_2027 is neither
-// attached nor given a constraint. It returns the run's verdict.
+// run of attachOrders2027 refuse it alike (requireRefusedAlike), and that
+// orders_2027 is neither attached nor given a constraint. It returns the
+// run's verdict.
 func requireAttachRefusedUpFront(t *testing.T, pool *pgxpool.Pool, opts migrate.Options, schema string) verdict.Verdict {
 	t.Helper()
 	attach := fmt.Sprintf(attachOrders2027, schema)
@@ -68,16 +106,24 @@ func requireAttachRefusedUpFront(t *testing.T, pool *pgxpool.Pool, opts migrate.
 	dry, refused, _, err := migrate.AdmitOnlineAttachCatalog(t.Context(), pool, parseOne(t, attach), schema, []string{attach}, false)
 	require.NoError(t, err)
 	require.True(t, refused)
-	assert.Equal(t, verdict.OutcomeRefused, dry.Outcome)
-	assert.Equal(t, verdict.ReasonUnsupportedStatement, dry.Reason)
-
 	v, err := migrate.Run(t.Context(), pool, parseOne(t, attach), opts)
 	require.NoError(t, err)
+
+	requireRefusedAlike(t, dry, v)
+	assert.Empty(t, partitionBoundOf(t, pool, schema, "orders_2027"))
+	assert.Zero(t, constraintsOn(t, pool, schema, "orders_2027"), "nothing was added")
+	return v
+}
+
+// requireRefusedAlike asserts that the dry run's verdict dry and the run's
+// verdict v both refuse the statement as unsupported, of the same class and
+// with the same detail.
+func requireRefusedAlike(t *testing.T, dry, v verdict.Verdict) {
+	t.Helper()
+	assert.Equal(t, verdict.OutcomeRefused, dry.Outcome)
+	assert.Equal(t, verdict.ReasonUnsupportedStatement, dry.Reason)
 	assert.Equal(t, verdict.OutcomeRefused, v.Outcome, v.Detail)
 	assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
 	assert.Equal(t, dry.Class, v.Class, "the dry run and the run refuse alike")
 	assert.Equal(t, dry.Detail, v.Detail, "the dry run and the run refuse alike")
-	assert.Empty(t, partitionBoundOf(t, pool, schema, "orders_2027"))
-	assert.Zero(t, constraintsOn(t, pool, schema, "orders_2027"), "nothing was added")
-	return v
 }

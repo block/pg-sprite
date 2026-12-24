@@ -788,7 +788,7 @@ func resolveAttachName(ctx context.Context, tx pgx.Tx, schema, name string) (uin
 // the attach needs to change only the catalog.
 func (f attachPartitionFlow) prepare(ctx context.Context, parentOID uint32, m attachMembership, table attachTable, target attachPartitionTarget) error {
 	if err := f.refusePrepare(ctx, m, table, target); err != nil {
-		return err
+		return prepareRefusal{err: err}
 	}
 	stale, err := dropOtherBoundProofs(ctx, f.pool, target.bound, f.opts.HolderWait, f.tracker, everyBoundProof)
 	for _, name := range stale {
