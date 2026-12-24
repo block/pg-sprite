@@ -112,7 +112,10 @@ func AdmitOnlineAttachRequest(st statement.Statement, schema string, steps []str
 // the partition key of a partitioned table to attach or of a sub-partitioned
 // partition below it, a parent index or key the attach cannot give the
 // table (an EXCLUDE constraint, a DEFERRABLE key, or a key whose index is
-// not the plain unique btree index on its columns), and a DEFAULT partition
+// not the plain unique btree index on its columns), a column the parent
+// declares NOT NULL that the attach cannot set NOT NULL without a scan (a
+// nullable column of a composite type, or a NOT VALID not-null constraint),
+// and a DEFAULT partition
 // whose write window acceptWindow does not accept are refused with the
 // verdicts [Run] ends in,
 // decided from the same checks the attach makes before it gives the table
