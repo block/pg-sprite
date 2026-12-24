@@ -48,6 +48,11 @@ func TestRunProvesCatalogOnlyAgainstTheLiveTable(t *testing.T) {
 		// SET NOT NULL reaches the size guard: run plainly, it becomes the
 		// online sequence, which no size limit applies to.
 		force bool
+		// refused is the reason a statement that does not run is refused
+		// for, when it is not the size limit: an added column whose
+		// default the proof would not evaluate is not proven in place, so
+		// it routes to copy-and-swap rather than reaching the size guard.
+		refused verdict.Reason
 	}{
 		{name: "widening an unread varchar", sql: `ALTER TABLE %[1]s.t ALTER COLUMN v TYPE varchar(100)`, runs: true},
 		{name: "raising numeric precision", sql: `ALTER TABLE %[1]s.t ALTER COLUMN num TYPE numeric(12,2)`, runs: true},
@@ -87,7 +92,7 @@ func TestRunProvesCatalogOnlyAgainstTheLiveTable(t *testing.T) {
 			setup: `CREATE INDEX t_id_v_set ON %[1]s.t (id) WHERE v <> ''`,
 			sql:   `ALTER TABLE %[1]s.t ALTER COLUMN v TYPE varchar(100)`,
 		},
-		{name: "a stored default calling a user function", sql: `ALTER TABLE %[1]s.t ADD COLUMN once int DEFAULT %[1]s.one()`},
+		{name: "a stored default calling a user function", sql: `ALTER TABLE %[1]s.t ADD COLUMN once int DEFAULT %[1]s.one()`, refused: verdict.ReasonBackendUnavailable},
 		{name: "a SET DEFAULT calling a user function", sql: `ALTER TABLE %[1]s.t ALTER COLUMN age SET DEFAULT %[1]s.one()`},
 		{name: "a SET DEFAULT on a domain column", sql: `ALTER TABLE %[1]s.t ALTER COLUMN label SET DEFAULT 'x'`},
 	}
@@ -127,7 +132,11 @@ func TestRunProvesCatalogOnlyAgainstTheLiveTable(t *testing.T) {
 				return
 			}
 			assert.Equal(t, verdict.OutcomeRefused, v.Outcome, "%+v", v)
-			assert.Equal(t, verdict.ReasonTableTooLarge, v.Reason)
+			want := verdict.ReasonTableTooLarge
+			if tc.refused != "" {
+				want = tc.refused
+			}
+			assert.Equal(t, want, v.Reason)
 		})
 	}
 }

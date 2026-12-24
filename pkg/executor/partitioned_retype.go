@@ -28,15 +28,17 @@ import (
 // ErrRetypeTreeChanged is returned when the partition tree, or the
 // partitioned indexes that read the retyped columns, changed between the
 // copies' builds and the swap: a partition with no copy, a copy whose
-// partition left the tree, or a partitioned index gained or lost. It is
-// also returned when no partitioned index reads a retyped column when the
-// run begins. The swap changes nothing, and a rerun reuses the copies
-// already built and copies what changed.
+// partition left the tree, or a partitioned index gained or lost. The swap
+// changes nothing, and a rerun reuses the copies already built and copies
+// what changed. It is also returned when no partitioned index reads a
+// retyped column when the run begins; nothing was built, and the same call
+// refuses again, so the caller plans the statement again.
 var ErrRetypeTreeChanged = errors.New("the partition tree or its partitioned indexes changed since the copies were built")
 
 // PartitionedRetypeReport says what an online retype of a partitioned
-// table's column did. It is returned only after the swap committed, so it
-// means "retyped, with every partitioned index valid again".
+// table's column did. It is set only after the swap committed, so it means
+// "retyped, with every partitioned index valid again"; with an error it is
+// the zero report, whatever copies the run built.
 type PartitionedRetypeReport struct {
 	// Indexes lists the partitioned indexes the retype carried across, in
 	// name order.
@@ -129,7 +131,7 @@ func RetypePartitionedColumn(ctx context.Context, cfg dbconn.Config, pool *pgxpo
 		return runErr
 	})
 	if err != nil {
-		return rep, stop.withCopies(ctx, pool, err)
+		return PartitionedRetypeReport{}, stop.withCopies(ctx, pool, err)
 	}
 	rep.Duration = elapsedSince(at.Tracker, start)
 	return rep, nil
@@ -149,21 +151,7 @@ func admitPartitionedRetype(st statement.Statement, pt preflight.PreflightedTabl
 	if !pt.Partitioned() {
 		return nil, fmt.Errorf("%w: %s is not a partitioned table", ErrInvariantViolation, qualifiedName(pt.Schema(), pt.Table()))
 	}
-	ops, err := statement.ParseOps(st.SQL())
-	if err != nil {
-		return nil, fmt.Errorf("read the retype %q: %w", st.SQL(), err)
-	}
-	if len(ops) == 0 {
-		return nil, fmt.Errorf("%w: %q has no subcommand", ErrInvariantViolation, st.SQL())
-	}
-	columns := make([]string, 0, len(ops))
-	for _, op := range ops {
-		if op.Kind != statement.OpAlterColumnType || op.HasUsing || op.Only {
-			return nil, fmt.Errorf("%w: %q is not only column retypes without USING or ONLY", ErrInvariantViolation, st.SQL())
-		}
-		columns = append(columns, op.Column)
-	}
-	return columns, nil
+	return retypedColumns(st)
 }
 
 // runPartitionedRetype is the retype under the parent's lock. It also
@@ -172,36 +160,18 @@ func runPartitionedRetype(ctx context.Context, pool *pgxpool.Pool, pt preflight.
 	b Budget, retry RetryPolicy, cb ConcurrentBudget, at RunStep) (PartitionedRetypeReport, retypeStop, error) {
 	var rep PartitionedRetypeReport
 	var stop retypeStop
-	tx := briefTx{pool: pool}
-	var (
-		tableOID uint32
-		indexes  []retypeIndexTree
-	)
-	err := tx.read(ctx, "read the partitioned indexes "+st.SQL()+" rebuilds", func(ctx context.Context, q querier) error {
-		var err error
-		if tableOID, err = retypeTableOID(ctx, q, pt.Schema(), pt.Table()); err != nil {
-			return err
-		}
-		indexes, err = readRetypeIndexTrees(ctx, q, tableOID, columns)
-		return err
-	})
-	if err != nil {
-		return rep, stop, err
-	}
-	if len(indexes) == 0 {
-		return rep, stop, fmt.Errorf("%w: no partitioned index under %s reads a retyped column", ErrRetypeTreeChanged, qualifiedName(pt.Schema(), pt.Table()))
-	}
+	tableOID, indexes, err := carriableRetypeTrees(ctx, pool, st, columns)
+	// A shape refusal still returns the trees it read, so the stop names
+	// the copies an earlier run left on them.
 	for _, idx := range indexes {
 		stop.roots = append(stop.roots, idx.root())
 	}
-	for _, idx := range indexes {
-		if err := idx.requireCarriable(); err != nil {
-			return rep, stop, err
-		}
+	if err != nil {
+		return rep, stop, err
 	}
 
-	copies := make(map[uint32][]retypeIndexCopy, len(indexes))
-	builtFor := make(map[uint32]string, len(indexes))
+	swap := retypeSwap{tableOID: tableOID, schema: pt.Schema(), table: pt.Table(), columns: columns,
+		searchPath: AttemptSearchPath(pt.Schema(), nil)}
 	for _, idx := range indexes {
 		root := idx.root()
 		built, err := buildRetypeIndexCopies(ctx, pool, root.schema, root.name, cb, at.Tracker)
@@ -209,16 +179,13 @@ func runPartitionedRetype(ctx context.Context, pool *pgxpool.Pool, pt preflight.
 		if err != nil {
 			return rep, stop, err
 		}
-		copies[root.oid] = built
-		builtFor[root.oid] = root.qualified()
+		swap.addCopies(root, built)
 		rep.Indexes = append(rep.Indexes, retypedIndex(root, built))
 	}
 
 	if at.Tracker != nil {
 		at.Tracker.StartStep(at.Step, progress.OperationBrief, st.SQL())
 	}
-	swap := retypeSwap{tableOID: tableOID, schema: pt.Schema(), table: pt.Table(), columns: columns, copies: copies,
-		builtFor: builtFor, searchPath: AttemptSearchPath(pt.Schema(), nil)}
 	locked, err := nativeLockedTables(st, pt.Schema(), pt.Table())
 	if err != nil {
 		return rep, stop, err

@@ -110,16 +110,20 @@ func AdmitOnlineAttachRequest(st statement.Statement, schema string, steps []str
 // the live catalog on pool: a table the attach does not take, a bound it
 // cannot prove, a unique index or key of the parent that does not contain
 // the partition key of a partitioned table to attach or of a sub-partitioned
-// partition below it, and a DEFAULT partition whose write window
-// acceptWindow does not accept are refused with the verdicts [Run] ends in,
+// partition below it, a parent index or key the attach cannot give the
+// table (an EXCLUDE constraint, a DEFERRABLE key, or a key whose index is
+// not the plain unique btree index on its columns), and a DEFAULT partition
+// whose write window acceptWindow does not accept are refused with the
+// verdicts [Run] ends in,
 // decided from the same checks the attach makes before it gives the table
 // anything. Unlike
 // the run's refusal, it drops no proof an earlier accepted run left on the
 // DEFAULT partition. A table already attached to the parent under another
 // bound is the attach's failed verdict, not a refusal, so it is returned as
 // an error, where [Run] returns one. The checks the attach makes while it
-// gives the table what it needs, such as the parent's CHECKs and indexes it
-// must match, are not part of it, so a dry run does not claim them.
+// gives the table what it needs, such as the parent's CHECKs it must match
+// and the indexes it builds, are not part of it, so a dry run does not claim
+// them.
 // The verdict, the boolean, and the error mean what they mean for
 // [AdmitRoutedSteps]. The window is [DefaultWriteWindowAccepted] when the
 // admitted attach opens the DEFAULT partition's write window, which only an
@@ -145,7 +149,7 @@ func AdmitOnlineAttachCatalog(ctx context.Context, pool *pgxpool.Pool, st statem
 			return nil
 		}
 		return err
-	}, onlineAttachRefusal)
+	}, func(err error) (verdict.Refusal, bool) { return onlineAttachRunRefusal(err, nil) })
 	if err != nil {
 		return verdict.Verdict{}, false, NoDefaultWriteWindow, err
 	}
@@ -262,8 +266,9 @@ func AdmitCopySwapRoute(st statement.Statement, read StoppedRun, rs router.State
 // backend: a target that is a partitioned parent, a partition, or part of
 // an inheritance tree is refused with the verdict [Run] ends in when the
 // route's preflight refuses it — reason copy-and-swap-refused, cause
-// copy-and-swap-partitioned, or the unlogged or forced row security cause
-// the preflight decides first — read from the live catalog on pool through
+// copy-and-swap-partitioned, or the unlogged or forced row security cause,
+// of the table or a partition of it, the preflight decides first — read
+// from the live catalog on pool through
 // preflight.CheckCopySwapPartitioning. It claims nothing else the route's
 // preflight decides: the privileges, every other table's shape, and the
 // cluster and volume are read when the route runs, as is whether the run

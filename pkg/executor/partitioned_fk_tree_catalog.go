@@ -15,30 +15,6 @@ import (
 // catalogReadPath, and every relation, function, operator, and cast is
 // pg_catalog-qualified (CO-9).
 
-// fkColumnsRead is one table's foreign key columns as one read found them:
-// the attribute number of every column in the foreign key's order, or the
-// first column, in that order, the table does not have.
-type fkColumnsRead struct {
-	attnums []int16
-	// lacksColumn is whether the table does not have the column missing
-	// names; any name, the empty one included, can be missing.
-	lacksColumn bool
-	missing     string
-}
-
-// of returns the attribute numbers, or the error fkColumnAttnums returns
-// for a table without one of the columns. A table the read did not cover
-// has neither, and fails closed.
-func (r fkColumnsRead) of(node partitionNode) ([]int16, error) {
-	if r.lacksColumn {
-		return nil, fmt.Errorf("table %s has no column %q for the foreign key", node.qualified(), r.missing)
-	}
-	if len(r.attnums) == 0 {
-		return nil, fmt.Errorf("%w: the foreign key columns of %s were not read", ErrInvariantViolation, node.qualified())
-	}
-	return r.attnums, nil
-}
-
 // fkColumnsOfSQL is fkColumnSQL for every table in $1 and every column in
 // $2: one row per table and column, in the foreign key's order, with a NULL
 // attnum when the table has no live column of that name.
@@ -54,10 +30,11 @@ const fkColumnsOfSQL = `SELECT r.relid, w.name, a.attnum
 
 // readFKColumnsOf reads the attribute numbers of the foreign key's columns
 // of every node in one statement, keyed by the node's OID, and nothing else
-// of them. A name too long to be a column's is read as missing from every
-// table that has all the names before it (askableColumnNames), so the
-// table is refused by name.
-func readFKColumnsOf(ctx context.Context, q querier, nodes []partitionNode, names []string) (map[uint32]fkColumnsRead, error) {
+// of them: each node's attribute numbers, in the foreign key's order, or
+// the first column, in that order, the table does not have. A name too long
+// to be a column's is read as missing from every table that has all the
+// names before it (askableColumnNames), so the table is refused by name.
+func readFKColumnsOf(ctx context.Context, q querier, nodes []partitionNode, names []string) (map[uint32]columnsRead[int16], error) {
 	oids := make([]uint32, 0, len(nodes))
 	for _, n := range nodes {
 		oids = append(oids, n.oid)
@@ -68,7 +45,7 @@ func readFKColumnsOf(ctx context.Context, q querier, nodes []partitionNode, name
 		return nil, fmt.Errorf("read the foreign key columns of %d tables: %w", len(nodes), err)
 	}
 	defer rows.Close()
-	found := make(map[uint32]fkColumnsRead, len(nodes))
+	found := make(map[uint32]columnsRead[int16], len(nodes))
 	for rows.Next() {
 		var (
 			relid  uint32
@@ -79,14 +56,7 @@ func readFKColumnsOf(ctx context.Context, q querier, nodes []partitionNode, name
 			return nil, fmt.Errorf("scan the foreign key columns of %d tables: %w", len(nodes), err)
 		}
 		read := found[relid]
-		switch {
-		case read.lacksColumn:
-			// A column earlier in the foreign key's order is already missing.
-		case attnum == nil:
-			read.lacksColumn, read.missing = true, name
-		default:
-			read.attnums = append(read.attnums, *attnum)
-		}
+		read.fold(name, attnum != nil, deref(attnum))
 		found[relid] = read
 	}
 	if err := rows.Err(); err != nil {
@@ -95,9 +65,7 @@ func readFKColumnsOf(ctx context.Context, q querier, nodes []partitionNode, name
 	if tooLong != nil {
 		for _, n := range nodes {
 			read := found[n.oid]
-			if !read.lacksColumn {
-				read.lacksColumn, read.missing = true, *tooLong
-			}
+			read.lackTooLong(*tooLong)
 			found[n.oid] = read
 		}
 	}

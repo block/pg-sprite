@@ -176,15 +176,28 @@ func (f discardFixture) assertSourceUntouched(t *testing.T, rows int) {
 	assert.Equal(t, rows, count, "every row of the source stands")
 }
 
+// assertLiveRunGone checks that nothing the stopped live run left stands:
+// its slot, its publication, its shadow, and its row.
+func (f discardFixture) assertLiveRunGone(t *testing.T, stopped checkpoint.Checkpoint) {
+	t.Helper()
+	assert.False(t, slotPresent(t, f.pool, stopped.SlotName), "the slot no longer holds WAL")
+	assert.False(t, publicationPresent(t, f.pool, stopped.PublicationName))
+	assert.False(t, f.relationPresent(t, stopped.ShadowTable))
+	_, found := f.row(t)
+	assert.False(t, found, "the checkpoint row is deleted")
+}
+
 // runDiscard runs the discard command with --json and returns its report
 // and error.
 func runDiscard(t *testing.T, url, table string) (discardReport, error) {
 	t.Helper()
 	return runDiscardCmd(t, &DiscardCmd{
 		DBFlags: DBFlags{
-			URL:              url,
-			LockTimeout:      3 * time.Second,
-			StatementTimeout: 30 * time.Second,
+			URL: url,
+			SessionFlags: SessionFlags{
+				LockTimeout:      3 * time.Second,
+				StatementTimeout: 30 * time.Second,
+			},
 		},
 		Table: table,
 		JSON:  true,
@@ -216,7 +229,15 @@ func TestDiscardDropsAStoppedLiveRun(t *testing.T) {
 
 	report, err := runDiscard(t, f.url, f.table())
 	require.NoError(t, err)
-	assert.Equal(t, discardReport{
+	assert.Equal(t, f.liveRunDiscarded(stopped), report)
+	f.assertLiveRunGone(t, stopped)
+	f.assertSourceUntouched(t, 1000)
+}
+
+// liveRunDiscarded is the report of a discard that dropped everything the
+// live run stopped in catching_up left.
+func (f discardFixture) liveRunDiscarded(stopped checkpoint.Checkpoint) discardReport {
+	return discardReport{
 		FormatVersion: discardFormatVersion,
 		Table:         f.table(),
 		Outcome:       discardOutcomeDiscarded,
@@ -224,13 +245,41 @@ func TestDiscardDropsAStoppedLiveRun(t *testing.T) {
 		Shadow:        stopped.ShadowTable,
 		Slot:          stopped.SlotName,
 		Publication:   stopped.PublicationName,
-	}, report)
-	assert.False(t, slotPresent(t, f.pool, stopped.SlotName), "the slot no longer holds WAL")
-	assert.False(t, publicationPresent(t, f.pool, stopped.PublicationName))
-	assert.False(t, f.relationPresent(t, stopped.ShadowTable))
-	_, found := f.row(t)
-	assert.False(t, found, "the checkpoint row is deleted")
-	f.assertSourceUntouched(t, 1000)
+	}
+}
+
+// A live run stopped while it catches up, whose table was then dropped and
+// made again under its name:
+//
+//	DROP TABLE orders CASCADE;
+//	CREATE TABLE orders (
+//		id  int PRIMARY KEY,
+//		qty int NOT NULL
+//	);
+//
+// The drop took the table out of the run's publication, which now
+// publishes no table. The row records the run's source by OID and no
+// relation bears it, so the discard takes that publication with the slot,
+// drops the shadow and the row, and reports source_replaced, since the
+// shadow it dropped held a copy of the old table's rows. The table under
+// the name is left as it was made.
+func TestDiscardOfARemadeTableDropsTheLiveRunAndReportsTheSourceReplaced(t *testing.T) {
+	f := newDiscardFixture(t, testutil.StartPostgresWithSettings(t, "wal_level=logical", "wal_sender_timeout=2s"))
+	stopped := f.stopRetypeAt(t, checkpoint.PhaseCatchingUp, false)
+	f.exec(t, `DROP TABLE %s.orders CASCADE`)
+	f.exec(t, `
+		CREATE TABLE %s.orders (
+			id  int PRIMARY KEY,
+			qty int NOT NULL
+		)`)
+
+	report, err := runDiscard(t, f.url, f.table())
+	require.NoError(t, err)
+	want := f.liveRunDiscarded(stopped)
+	want.SourceReplaced = true
+	assert.Equal(t, want, report)
+	f.assertLiveRunGone(t, stopped)
+	f.assertSourceUntouched(t, 0)
 }
 
 // An offline run stopped while it verifies leaves the source fenced, so
@@ -311,29 +360,12 @@ func TestDiscardWithNoStoppedRunReportsNothing(t *testing.T) {
 // from the cutover save, so the done save after the swap times out.
 func TestDiscardRefusesARunWhoseSwapCommitted(t *testing.T) {
 	f := newDiscardFixture(t, testutil.StartPostgres(t))
-	var holder pgx.Tx
+	var hold cutoverRowHold
 	err := f.runRetype(t, true, func(ctx context.Context, cp checkpoint.Checkpoint) error {
-		if cp.Phase != checkpoint.PhaseCutover {
-			return nil
-		}
-		tx, err := f.pool.Begin(context.WithoutCancel(ctx))
-		if err != nil {
-			return err
-		}
-		holder = tx
-		// Only this run's row: the checkpoint table is shared with every
-		// other test on the server, whose saves would time out on it too.
-		_, err = tx.Exec(ctx, `
-			SELECT 1
-			FROM pgsprite.pgsprite_checkpoint
-			WHERE schema_name = $1
-				AND table_name = 'orders'
-			FOR UPDATE`, f.schema)
-		return err
+		return hold.hook(ctx, f.pool, f.schema, cp)
 	})
 	require.Error(t, err, "the done save timed out on the locked row")
-	require.NotNil(t, holder)
-	require.NoError(t, holder.Rollback(t.Context()))
+	hold.release(t)
 	require.Equal(t, "bigint", f.qtyType(t), "the swap committed: the table under the source's name has the new type")
 
 	report, err := runDiscard(t, f.url, f.table())

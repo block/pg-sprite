@@ -492,12 +492,13 @@ relabels only a column that no partitioned index reads, as a key, in an expressi
 predicate, whether the index stands alone or backs a constraint. It reads those indexes off
 the live parent, takes the rewrite route for a column one of them reads, and takes it marked
 unverified when they were not read. `migrate --alter` runs a statement that only retypes such
-columns online when every partitioned index that reads them is plain or unique: it builds a
+columns online when every partitioned index that reads them is plain or unique, and so does
+`migrate --desired` for a file whose plan retypes them: it builds a
 copy of each partition's index with `CREATE INDEX CONCURRENTLY` while writes continue, then
 retypes the column and attaches the copies in place of the partitioned indexes in one brief
 transaction that builds no index, so the index names do not change. Anything else is refused
 with `copy-and-swap-refused` and nothing executed: cause `partitioned-index-rebuild` for an
-index that backs a constraint, a statement with other subcommands, a desired file, a resumed
+index that backs a constraint, a statement with other subcommands, a resumed
 or forced run, or a partition's index whose shape the copy cannot carry, whose
 `partitioned_indexes` names each index that reads the column with its kind and whose detail
 names the path that runs the change (the retype as an `ALTER TABLE` of its own, or only the
@@ -561,7 +562,9 @@ catalog shape as input. Without it, no type change can be proven free, and the p
 routes the statement to the rewrite path rather than gamble.
 
 Once a native type change commits, pg-sprite runs a whole-table `ANALYZE` under the same
-lock and statement budgets as the change. A type change on an inheritance parent recurses
+lock and statement budgets as the change, and so does the online retype of a partitioned
+table's column once its swap commits, since autovacuum never analyzes a partitioned table
+itself. A type change on an inheritance parent recurses
 into its children and deletes their statistics too, and `ANALYZE` on the parent does not
 analyze them, so the refresh names every child; a partitioned table needs no such list,
 since `ANALYZE` on it recurses into its partitions. The verdict's `statistics_refresh`

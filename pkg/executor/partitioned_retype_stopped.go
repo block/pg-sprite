@@ -130,7 +130,7 @@ func standingCopiesOf(ctx context.Context, q querier, root retypeIndexNode) ([]P
 		if node.subPartitioned() {
 			continue
 		}
-		cur, found, err := relationByName(ctx, q, node.schema, retypeCopyName(root.name, node.oid))
+		cur, found, err := relationByName(ctx, q, node.schema, retypeCopyName(root.schema, root.name, node.oid))
 		if err != nil {
 			return nil, err
 		}

@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -23,9 +24,22 @@ import (
 // run is the diff flow: parse and admit the desired file, derive the routed
 // convergence plan through the exported pipeline (pkg/diffplan — the same
 // front door orchestrators call as a library), and print the ordered plan.
-// Nothing is ever executed against the live table.
+// A --desired directory diffs every desired file under it in one run
+// (runDirectory). Nothing is ever executed against the live table.
 func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
-	logger := c.diag()
+	if c.betweenDirectories() {
+		return c.runBetweenDirectories(ctx, out)
+	}
+	info, err := os.Stat(c.Desired)
+	if err != nil {
+		return fmt.Errorf("read desired schema: %w", err)
+	}
+	if info.IsDir() {
+		return c.runDirectory(ctx, out)
+	}
+	if len(c.Exclude) > 0 {
+		return fmt.Errorf("--exclude applies only when --desired names a directory, and %s is a file", c.Desired)
+	}
 	raw, err := os.ReadFile(c.Desired)
 	if err != nil {
 		return fmt.Errorf("read desired schema: %w", err)
@@ -34,11 +48,34 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 	if err != nil {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, "")
 	}
+	pools := newRunPool(c.Config())
+	defer pools.close()
+	return c.diffFile(ctx, out, pools, file)
+}
+
+// diffFile derives and prints the plan for the admitted desired file
+// c.Desired names, through the planner its front door selects. pools opens
+// the connection on first use, so a run over several files shares one.
+func (c *DiffCmd) diffFile(ctx context.Context, out io.Writer, pools *runPool, file statement.DesiredFile) error {
+	logger := c.diag()
+	var err error
 	if enumType, ok := file.EnumType(); ok {
 		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "an enum type file, which declares no foreign key"); err != nil {
 			return err
 		}
-		return c.runEnumTypeDiff(ctx, out, enumType)
+		return c.runEnumTypeDiff(ctx, out, pools, enumType)
+	}
+	if partitions, ok := file.Partitions(); ok {
+		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "a partitions file, which declares no foreign key"); err != nil {
+			return err
+		}
+		return c.runPartitionsDiff(ctx, out, partitions)
+	}
+	if extension, ok := file.Extension(); ok {
+		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "an extension file, which declares no foreign key"); err != nil {
+			return err
+		}
+		return c.runExtensionDiff(ctx, out, extension)
 	}
 	if sequence, ok := file.Sequence(); ok {
 		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "a sequence file, which declares no foreign key"); err != nil {
@@ -51,7 +88,12 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 			return fmt.Errorf("--extension-schema: %w", err)
 		}
 		rowSecurity = rowSecurity.WithForeignKeySchemas(c.ForeignKeySchema...)
-		return c.runRowSecurityDiff(ctx, out, rowSecurity, migrate.DefaultOptions().Budget.Brief)
+		if c.RefuseForeignKeys {
+			if v, refused := migrate.RowSecurityForeignKeyVerdict(rowSecurity); refused {
+				return c.writeVerdictRefusal(out, v, errors.New(v.Detail))
+			}
+		}
+		return c.runRowSecurityDiff(ctx, out, pools, rowSecurity, migrate.DefaultOptions().Budget.Brief)
 	}
 	ds, ok := file.Schema()
 	if !ok {
@@ -62,13 +104,18 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 	}
 	logger.Debug("desired schema parsed", "table", ds.Table(), "statements", len(ds.Statements()))
 
-	pool, err := dbconn.NewPool(ctx, c.Config())
+	pool, err := pools.get(ctx)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
 
-	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: c.Schema, Desired: ds, ForeignKeySchemas: c.ForeignKeySchema})
+	report, err := diffplan.Plan(ctx, pool, diffplan.Request{
+		Schema:               c.Schema,
+		Desired:              ds,
+		ForeignKeySchemas:    c.ForeignKeySchema,
+		RefuseForeignKeys:    c.RefuseForeignKeys,
+		AssumeTablesHoldRows: c.AssumeTablesHoldRows,
+	})
 	if err != nil {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, ds.Statements()[0].SQL())
 	}
@@ -84,19 +131,60 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 // adds the labels the live type lacks. --extension-schema widens how a
 // table file's names resolve, and an enum type file names nothing to
 // resolve, so the flag has no effect here.
-func (c *DiffCmd) runEnumTypeDiff(ctx context.Context, out io.Writer, desired statement.DesiredEnumType) error {
+func (c *DiffCmd) runEnumTypeDiff(ctx context.Context, out io.Writer, pools *runPool, desired statement.DesiredEnumType) error {
 	logger := c.diag()
 	logger.Debug("desired enum type parsed", "type", desired.Name(), "labels", len(desired.Labels()))
-	pool, err := dbconn.NewPool(ctx, c.Config())
+	pool, err := pools.get(ctx)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
 	report, err := diffplan.PlanEnumType(ctx, pool, c.Schema, desired)
 	if err != nil {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, desired.Statements()[0].SQL())
 	}
 	logger.Debug("enum type diff derived", "schema", report.Schema, "type", report.Type, "changes", len(report.Statements))
+	return c.writeDiffReport(out, report, nil)
+}
+
+// runExtensionDiff is the diff flow for a desired extension file: the plan
+// installs the extension when the database lacks it. --extension-schema
+// widens how a table file's names resolve, and an extension file names
+// nothing to resolve, so the flag has no effect here.
+func (c *DiffCmd) runExtensionDiff(ctx context.Context, out io.Writer, desired statement.DesiredExtension) error {
+	logger := c.diag()
+	logger.Debug("desired extension parsed", "extension", desired.Name())
+	pool, err := dbconn.NewPool(ctx, c.Config())
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	report, err := diffplan.PlanExtension(ctx, pool, c.Schema, desired)
+	if err != nil {
+		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, desired.Statements()[0].SQL())
+	}
+	logger.Debug("extension diff derived", "schema", report.Schema, "extension", report.Extension, "changes", len(report.Statements))
+	return c.writeDiffReport(out, report, nil)
+}
+
+// runPartitionsDiff is the diff flow for a desired partitions file: the
+// plan creates each declared partition the live parent lacks, and reports
+// the live partitions the file does not match as advisories.
+// --extension-schema widens how a table file's names resolve, and a
+// partitions file names nothing to resolve but its tables, so the flag has
+// no effect here.
+func (c *DiffCmd) runPartitionsDiff(ctx context.Context, out io.Writer, desired statement.DesiredPartitions) error {
+	logger := c.diag()
+	logger.Debug("desired partitions parsed", "table", desired.Parent(), "partitions", len(desired.Partitions()))
+	pool, err := dbconn.NewPool(ctx, c.Config())
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	report, err := diffplan.PlanPartitions(ctx, pool, c.Schema, desired)
+	if err != nil {
+		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, desired.Statements()[0].SQL())
+	}
+	logger.Debug("partitions diff derived", "schema", report.Schema, "table", report.Table, "changes", len(report.Statements))
 	return c.writeDiffReport(out, report, nil)
 }
 
@@ -134,6 +222,7 @@ func (c *DiffCmd) writeDiffReport(out io.Writer, report plan.Report, preflight *
 	if err != nil {
 		return err
 	}
+	c.recordChanges(len(report.Statements) > 0)
 	// A plan execution would refuse exits with the refusal code — the same
 	// contract the dry run uses — so CI can gate on the diff without
 	// parsing the report.
@@ -178,6 +267,12 @@ func writePlanText(out io.Writer, report plan.Report) error {
 			}
 			return writeAdvisoryText(out, report.Advisories)
 		}
+		if report.Extension != "" {
+			if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("no changes: extension %s is installed with every attribute the file declares", report.Extension))); err != nil {
+				return fmt.Errorf("write plan: %w", err)
+			}
+			return nil
+		}
 		if report.Sequence != "" {
 			if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("no changes: sequence %s.%s holds every parameter the file declares", report.Schema, report.Sequence))); err != nil {
 				return fmt.Errorf("write plan: %w", err)
@@ -190,7 +285,11 @@ func writePlanText(out io.Writer, report plan.Report) error {
 			}
 			return nil
 		}
-		if _, err := fmt.Fprintln(out, "-- no changes to run; the live table carries an unfinished index build the plan leaves alone"); err != nil {
+		note := "-- no changes to run; the live table carries an unfinished index build the plan leaves alone"
+		if partitionAdvisories(report.Advisories) {
+			note = "-- no changes to run; the live table has every partition the file declares and partitions the file does not match, which the plan leaves alone"
+		}
+		if _, err := fmt.Fprintln(out, note); err != nil {
 			return fmt.Errorf("write plan: %w", err)
 		}
 		return writeAdvisoryText(out, report.Advisories)
@@ -227,7 +326,7 @@ func writePlanText(out io.Writer, report plan.Report) error {
 // advisory is never a statement to run.
 func writeAdvisoryText(out io.Writer, advisories []schemadiff.Advisory) error {
 	for _, a := range advisories {
-		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("%s: %s %s", a.Kind, a.Subject(), a.Kind.Description()))); err != nil {
+		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("%s: %s %s", a.Kind, a.Subject(), a.Description()))); err != nil {
 			return fmt.Errorf("write plan: %w", err)
 		}
 	}
@@ -300,6 +399,18 @@ func writeChangeText(out io.Writer, ps plan.Statement) error {
 		// holds SHARE ROW EXCLUSIVE on the whole tree, so it is commented out
 		// like a refusal.
 		if _, err := fmt.Fprintln(out, "-- only the engine runs this build, one partition at a time while the table keeps taking writes, then a brief ACCESS EXCLUSIVE lock on the referenced table: use pg-sprite migrate --desired or pg-sprite migrate --alter"); err != nil {
+			return fmt.Errorf("write plan: %w", err)
+		}
+		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(ps.SQL+";")); err != nil {
+			return fmt.Errorf("write plan: %w", err)
+		}
+		return nil
+	}
+	if ps.Execution == planner.ExecutionPartitionedRetype {
+		// Run as written, the statement rebuilds every partition's index
+		// under ACCESS EXCLUSIVE on the whole tree, so it is commented out
+		// like a refusal.
+		if _, err := fmt.Fprintln(out, "-- only the engine runs this retype, building a copy of each partition's index while the table keeps taking writes, then swapping them in under a brief lock: use pg-sprite migrate --desired or pg-sprite migrate --alter"); err != nil {
 			return fmt.Errorf("write plan: %w", err)
 		}
 		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(ps.SQL+";")); err != nil {

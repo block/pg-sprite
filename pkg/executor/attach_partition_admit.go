@@ -17,15 +17,19 @@ import (
 // nothing and, when plain, have no inheritance children
 // (ErrAttachPartitionTable), every unique index and key of the
 // parent must contain the partition key of a partitioned one and of every
-// sub-partitioned partition below it (*UniqueIndexPartitionKeyError), and a
+// sub-partitioned partition below it (*UniqueIndexPartitionKeyError), the
+// parent may have no EXCLUDE constraint, and no DEFERRABLE key or key whose
+// index is not the plain unique btree index on its columns, that the table
+// does not already have (CodeAttachPartitionIndexUnsupported), and a
 // DEFAULT partition needs acceptDefaultWindow
 // (ErrAttachPartitionDefaultWindow). A table already
 // attached to the parent under the statement's bound is admitted, as the
 // attach only drops the proofs an earlier run left on it; under another
 // bound it is refused as the attach refuses it
 // (CodeAttachPartitionUnderAnotherBound). What the attach decides while it
-// prepares the table, such as the parent's CHECKs and indexes it must match,
-// is not part of it, so a caller does not claim it. opensWindow reports that
+// gives the table what it needs, such as the parent's CHECKs it must match
+// and the indexes it builds, is not part of it, so a caller does not claim
+// it. opensWindow reports that
 // the admitted attach will open the DEFAULT partition's write window, which
 // only an accepted window admits; it is false for a parent with no DEFAULT
 // partition and for a table already attached, which the attach does not
@@ -41,9 +45,12 @@ func AdmitAttachPartition(ctx context.Context, pool *pgxpool.Pool, sql string, a
 		searchPath: AttemptSearchPath(attach.ParentSchema, nil),
 		opts:       AttachPartitionOptions{AcceptDefaultWriteWindow: acceptDefaultWindow},
 	}
-	table, target, err := f.resolveTarget(ctx)
+	table, attached, target, err := f.resolveTarget(ctx)
 	if err != nil {
 		return false, err
+	}
+	if attached.found {
+		return false, nil
 	}
 	m, err := f.readMembership(ctx, table, target)
 	if err != nil {
@@ -63,14 +70,6 @@ func AdmitAttachPartition(ctx context.Context, pool *pgxpool.Pool, sql string, a
 // makes before it drops leftover proofs.
 func (f attachPartitionFlow) requireAttachedUnderStatement(ctx context.Context, table attachTable, target attachPartitionTarget, m attachMembership) error {
 	return briefTx{pool: f.pool}.read(ctx, "compare the bound of "+table.qualified(), func(ctx context.Context, q querier) error {
-		key, err := readAttachKey(ctx, q, target.parentOID)
-		if err != nil {
-			return err
-		}
-		reviewed, err := resolveAttachBound(ctx, q, key, f.attach.Bound)
-		if err != nil {
-			return err
-		}
-		return requireAttachedUnder(ctx, q, key, reviewed, target.bound, m.bound)
+		return requireAttachedUnderBound(ctx, q, target.parentOID, f.attach.Bound, target.bound, m.bound)
 	})
 }

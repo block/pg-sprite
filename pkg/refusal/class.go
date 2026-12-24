@@ -7,9 +7,10 @@
 // docs/refusal-classes.md; this package carries the ones the cause tables
 // there use, so a cause names its class where it is declared and the
 // periphery maps it onto the verdict contract without the core importing a
-// renderer. The verdict contract's one further class,
-// no-online-safety-problem, describes a statement that never reached the
-// engine and no engine cause takes it.
+// renderer. The verdict contract's two further classes are its own:
+// no-online-safety-problem describes a statement that never reached the
+// engine, and project-rule a refusal made by a rule the caller turned on;
+// no engine cause takes either.
 //
 // A class is a triage decision, not an action: the row for the cause in
 // docs/refusal-classes.md decides what the consumer does, and a class on its

@@ -274,14 +274,17 @@ func TestIrreversibleOperationRegistryIsComplete(t *testing.T) {
 			"Options.CopySwap.Enabled": true,
 			// Keeps the retained source, so it loses less, not more.
 			"Options.CopySwap.KeepOld": true,
-			// Where the route's own sessions connect, how they verify TLS,
-			// and the name they report to the server.
+			// Where the route's own sessions connect, the database they
+			// open, how they verify TLS, and the name they report to the
+			// server.
 			"Options.CopySwap.Connection.URL":             true,
+			"Options.CopySwap.Connection.Database":        true,
 			"Options.CopySwap.Connection.CACertPath":      true,
 			"Options.CopySwap.Connection.RequirePQTLS":    true,
 			"Options.CopySwap.Connection.ApplicationName": true,
 			// The same, for the partitioned index build's table lock session.
 			"Options.Connection.URL":             true,
+			"Options.Connection.Database":        true,
 			"Options.Connection.CACertPath":      true,
 			"Options.Connection.RequirePQTLS":    true,
 			"Options.Connection.ApplicationName": true,
@@ -395,6 +398,12 @@ func TestIrreversibleOperationRegistryIsComplete(t *testing.T) {
 			// table's index drop. Only a table file's plan drops one.
 			"DesiredRequest.AcceptBlocking": true,
 		}
+		refusesMore := map[string]bool{
+			// Refuses a plan that adds a foreign key: it loses nothing, and
+			// admits less than the run without it.
+			"DesiredRequest.RefuseForeignKeys":     true,
+			"RowSecurityRequest.RefuseForeignKeys": true,
+		}
 		var names []string
 		for _, req := range []struct {
 			typ  reflect.Type
@@ -406,13 +415,18 @@ func TestIrreversibleOperationRegistryIsComplete(t *testing.T) {
 		} {
 			for _, sw := range policySwitches(req.typ, req.name, nil) {
 				names = append(names, sw.name)
-				assert.False(t, sw.isBool, "%s: a bool cannot name its table, so it cannot be an acknowledgement", sw.name)
+				if sw.isBool {
+					// A bool cannot name its table, so it is never an
+					// acknowledgement; it may only narrow what the run admits.
+					assert.True(t, refusesMore[sw.name], "%s is a bool on a desired-state request that is not declared to refuse more", sw.name)
+					continue
+				}
 				assert.True(t, declared[sw.name], "%s is a string on a desired-state request that is not classified", sw.name)
 			}
 		}
 		assert.ElementsMatch(t, []string{
-			"DesiredRequest.Schema", "DesiredRequest.ExpectedFingerprint", "DesiredRequest.AllowDestructive", "DesiredRequest.AcceptBlocking",
-			"RowSecurityRequest.Schema", "RowSecurityRequest.ExpectedFingerprint", "RowSecurityRequest.AllowDestructive",
+			"DesiredRequest.Schema", "DesiredRequest.RefuseForeignKeys", "DesiredRequest.ExpectedFingerprint", "DesiredRequest.AllowDestructive", "DesiredRequest.AcceptBlocking",
+			"RowSecurityRequest.Schema", "RowSecurityRequest.ExpectedFingerprint", "RowSecurityRequest.AllowDestructive", "RowSecurityRequest.RefuseForeignKeys",
 			"EnumTypeRequest.Schema", "EnumTypeRequest.ExpectedFingerprint",
 		}, names)
 		for _, op := range ops {

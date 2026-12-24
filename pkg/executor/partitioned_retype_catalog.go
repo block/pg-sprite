@@ -6,7 +6,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // The catalog reads of the online retype of a partitioned table's column:
@@ -26,8 +28,9 @@ type retypeIndexNode struct {
 	parentOID uint32
 	tableOID  uint32
 	table     string
-	// comment is the index's comment, or empty when it has none.
-	comment string
+	// quotedComment is the index's comment as a literal the server quoted,
+	// or empty when it has none.
+	quotedComment string
 	// The properties the swap cannot carry from an index to the one that
 	// replaces it.
 	tablespace      uint32
@@ -35,7 +38,7 @@ type retypeIndexNode struct {
 	replicaIdentity bool
 	clustered       bool
 	backsConstraint bool
-	statsTarget     bool
+	expression      bool
 	valid           bool
 }
 
@@ -65,9 +68,13 @@ func (t retypeIndexTree) leaves() map[uint32]retypeIndexNode {
 // setting the swap's replacement would not have: a replica identity or
 // clustering index, an index in a tablespace of its own, one with storage
 // parameters other than the partitioned index's, one that backs a
-// constraint, and one with a column statistics target. The run checks every
-// tree before it builds the first copy, so this refusal always means
-// nothing was built.
+// constraint, and one with an expression or a predicate, which ALTER COLUMN
+// TYPE rebuilds even where it relabels a plain key index. Only an
+// expression column can carry an index statistics target, so this also
+// refuses one. The run checks every tree before it builds the first copy,
+// and the swap checks again after the copies are built, so a setting that
+// appears during the build is refused with the copies in place; either
+// way the column and the indexes are unchanged.
 func (t retypeIndexTree) requireCarriable() error {
 	root := t.root()
 	for _, n := range t {
@@ -85,8 +92,8 @@ func (t retypeIndexTree) requireCarriable() error {
 			why = "has storage parameters other than " + root.qualified() + "'s"
 		case n.backsConstraint:
 			why = "backs a constraint"
-		case n.statsTarget:
-			why = "has a column statistics target"
+		case n.expression:
+			why = "has an expression or a predicate, so the retype rebuilds it on every table"
 		default:
 			continue
 		}
@@ -111,11 +118,46 @@ func retypeTableOID(ctx context.Context, q querier, schema, table string) (uint3
 	return oid, nil
 }
 
+// carriableRetypeTrees reads the partitioned table st alters and the tree of
+// every partitioned index a retype of columns rebuilds, and refuses, with
+// ErrRetypeIndexShape, a tree the swap cannot carry across. A refusal still
+// returns the table and the trees it read, so the retype can name the copies
+// an earlier run left on them.
+func carriableRetypeTrees(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, columns []string) (uint32, []retypeIndexTree, error) {
+	var (
+		tableOID uint32
+		indexes  []retypeIndexTree
+	)
+	err := briefTx{pool: pool}.read(ctx, "read the partitioned indexes "+st.SQL()+" rebuilds", func(ctx context.Context, q querier) error {
+		var err error
+		if tableOID, err = retypeTableOID(ctx, q, st.Schema(), st.Table()); err != nil {
+			return err
+		}
+		indexes, err = readRetypeIndexTrees(ctx, q, tableOID, columns)
+		return err
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(indexes) == 0 {
+		return 0, nil, fmt.Errorf("%w: no partitioned index under %s reads a retyped column", ErrRetypeTreeChanged, qualifiedName(st.Schema(), st.Table()))
+	}
+	for _, idx := range indexes {
+		if err := idx.requireCarriable(); err != nil {
+			return tableOID, indexes, err
+		}
+	}
+	return tableOID, indexes, nil
+}
+
 // retypeIndexRootsSQL selects, in name order, every partitioned index on the
 // table $1 or a partitioned table below it, attached to no index above it,
 // that reads one of the columns named in $2 as a key or in an expression or
 // predicate: the indexes a retype of those columns rebuilds. An index
-// attached under one of them is that one's to carry.
+// attached under one of them is that one's to carry. A dropped column needs
+// no filter, for two reasons: dropping a column drops every index that reads
+// it, so no index's key or dependency names a dropped column, and the server
+// renames a dropped column's attname, so the name match never finds it.
 const retypeIndexRootsSQL = `
 		WITH RECURSIVE tree(relid) AS (
 			SELECT $1::pg_catalog.oid
@@ -134,7 +176,6 @@ const retypeIndexRootsSQL = `
 		JOIN pg_catalog.pg_attribute a
 		  ON a.attrelid OPERATOR(pg_catalog.=) t.relid
 		 AND a.attnum OPERATOR(pg_catalog.>) 0
-		 AND NOT a.attisdropped
 		 AND a.attname OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[])
 		WHERE ic.relkind OPERATOR(pg_catalog.=) 'I'
 		  AND NOT EXISTS (
@@ -156,7 +197,6 @@ const retypeIndexRootsSQL = `
 
 // retypeIndexTreeSQL selects the tree of the partitioned index $1, parents
 // before the indexes attached under them, with what the swap reads of each.
-// attstattarget is NULL by default from PostgreSQL 17 and -1 before it.
 const retypeIndexTreeSQL = `
 		WITH RECURSIVE tree(oid, parent, depth) AS (
 			SELECT $1::pg_catalog.oid, 0::pg_catalog.oid, 0
@@ -167,14 +207,11 @@ const retypeIndexTreeSQL = `
 		)
 		SELECT c.oid, n.nspname, c.relname, c.relkind::pg_catalog.text,
 		       pg_catalog.pg_get_indexdef(c.oid), t.parent, x.indrelid, tc.relname,
-		       COALESCE(pg_catalog.obj_description(c.oid, 'pg_class'), ''),
+		       COALESCE(pg_catalog.quote_literal(pg_catalog.obj_description(c.oid, 'pg_class')), ''),
 		       c.reltablespace, COALESCE(c.reloptions, '{}'::pg_catalog.text[]),
 		       x.indisreplident, x.indisclustered,
 		       EXISTS (SELECT FROM pg_catalog.pg_constraint k WHERE k.conindid OPERATOR(pg_catalog.=) c.oid),
-		       EXISTS (SELECT FROM pg_catalog.pg_attribute a
-		                WHERE a.attrelid OPERATOR(pg_catalog.=) c.oid
-		                  AND a.attstattarget IS NOT NULL
-		                  AND a.attstattarget OPERATOR(pg_catalog.<>) -1),
+		       (x.indexprs IS NOT NULL OR x.indpred IS NOT NULL),
 		       x.indisvalid
 		FROM tree t
 		JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) t.oid
@@ -221,7 +258,7 @@ func readRetypeIndexTree(ctx context.Context, q querier, root retypeIndexNode) (
 	var tree retypeIndexTree
 	var n retypeIndexNode
 	if _, err := pgx.ForEachRow(rows, []any{&n.oid, &n.schema, &n.name, &n.relkind, &n.def, &n.parentOID, &n.tableOID, &n.table,
-		&n.comment, &n.tablespace, &n.reloptions, &n.replicaIdentity, &n.clustered, &n.backsConstraint, &n.statsTarget, &n.valid}, func() error {
+		&n.quotedComment, &n.tablespace, &n.reloptions, &n.replicaIdentity, &n.clustered, &n.backsConstraint, &n.expression, &n.valid}, func() error {
 		tree = append(tree, n)
 		return nil
 	}); err != nil {

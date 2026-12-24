@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -17,8 +18,8 @@ import (
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
-// onlineAttach runs an ALTER TABLE ... ATTACH PARTITION ... FOR VALUES as
-// the online attach and ends in one verdict. The router marks the statement
+// onlineAttach runs an ALTER TABLE ... ATTACH PARTITION, FOR VALUES or
+// DEFAULT, as the online attach and ends in one verdict. The router marks the statement
 // rewrite-required, because the submitted form scans the new table and the
 // DEFAULT partition and builds the parent's indexes under ACCESS EXCLUSIVE,
 // and the planner cannot construct the proofs that avoid that from the
@@ -32,7 +33,7 @@ import (
 // on the table it attaches, since the attach builds the parent's indexes on
 // the new table, which only a member of its owner may change.
 //
-// The attach's upfront refusals (onlineAttachRefusal) are refusals with
+// The attach's upfront refusals (onlineAttachRunRefusal) are refusals with
 // nothing added: each is decided before the attach gives the table
 // anything. Every other stop is a failed verdict: what the earlier steps
 // gave the table stays, and running the same statement again resumes.
@@ -80,7 +81,7 @@ func onlineAttach(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 			logger.Debug("online attach refused", "reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
 			return v, nil
 		}
-		if r, refused := onlineAttachRefusal(err); refused {
+		if r, refused := onlineAttachRunRefusal(err, rep.Steps); refused {
 			v := admissionRefusalVerdict(st, err, r, false)
 			logger.Debug("online attach refused", "reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
 			return v, nil
@@ -92,11 +93,40 @@ func onlineAttach(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 	logger.Debug("online attach committed", "table", qualified(st), "partition", rep.Table,
 		"attached", rep.Attached, "steps", len(rep.Steps), "elapsed", elapsed)
 	return verdict.Verdict{
-		Outcome:   verdict.OutcomeExecuted,
-		Statement: st.SQL(),
-		Table:     qualified(st),
-		Detail:    onlineAttachDetail(rep),
+		Outcome:     verdict.OutcomeExecuted,
+		Statement:   st.SQL(),
+		Table:       qualified(st),
+		Detail:      onlineAttachDetail(rep),
+		AttachScans: attachScans(rep),
 	}, nil
+}
+
+// attachScans is the verdict's account of the scans of the ATTACH the run
+// ran, nil when it found the table attached and ran none.
+func attachScans(rep executor.AttachPartitionReport) *verdict.AttachScans {
+	if !rep.Attached {
+		return nil
+	}
+	return &verdict.AttachScans{Table: string(rep.TableScan), DefaultPartition: string(rep.DefaultScan)}
+}
+
+// attachTransactionDetail says what the ATTACH's brief transaction read:
+// nothing, or the tables it may have scanned because PostgreSQL did not
+// confirm it took their proof CHECK as implying the bound. A scan reported
+// not skipped is unconfirmed, not proven (executor.AttachScanNotSkipped).
+func attachTransactionDetail(rep executor.AttachPartitionReport) string {
+	var scanned []string
+	if rep.TableScan == executor.AttachScanNotSkipped {
+		scanned = append(scanned, fmt.Sprintf("%s.%s", rep.Schema, rep.Table))
+	}
+	if rep.DefaultScan == executor.AttachScanNotSkipped {
+		scanned = append(scanned, "the DEFAULT partition")
+	}
+	if len(scanned) == 0 {
+		return "in one brief transaction that scanned and built nothing"
+	}
+	return fmt.Sprintf("in one brief transaction that built nothing but may have scanned %s under ACCESS EXCLUSIVE, "+
+		"because PostgreSQL did not confirm it took the proof CHECK as implying the bound", strings.Join(scanned, " and "))
 }
 
 // attachedTablePrivilegeRefusal refuses the online attach when the connected
@@ -221,6 +251,24 @@ func onlineAttachRefusal(err error) (verdict.Refusal, bool) {
 	}
 }
 
+// onlineAttachRunRefusal is onlineAttachRefusal for the online attach's run,
+// given the steps it recorded, and for its dry run, which records none. It
+// also refuses a parent index or key the attach cannot give the table, such
+// as an EXCLUDE constraint or a DEFERRABLE key, when the attach refused it
+// before any step gave the table anything: a capability boundary, since the
+// route does not build these yet. The index step refuses the same again for
+// a parent index added since, after earlier steps gave the table their
+// work, and that stop stays a failed verdict.
+func onlineAttachRunRefusal(err error, steps []executor.AttachPartitionStep) (verdict.Refusal, bool) {
+	if r, ok := onlineAttachRefusal(err); ok {
+		return r, true
+	}
+	if len(steps) == 0 && executor.OutcomeCode(err) == executor.CodeAttachPartitionIndexUnsupported {
+		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
+	}
+	return verdict.Refusal{}, false
+}
+
 // onlineAttachDetail says what a finished attach did, in one sentence.
 func onlineAttachDetail(rep executor.AttachPartitionReport) string {
 	partition := fmt.Sprintf("%s.%s", rep.Schema, rep.Table)
@@ -228,8 +276,8 @@ func onlineAttachDetail(rep executor.AttachPartitionReport) string {
 		return fmt.Sprintf("%s was already a partition %s; pg-sprite dropped any proof CHECK an earlier run left and changed nothing else", partition, rep.Bound)
 	}
 	return fmt.Sprintf("pg-sprite gave %s what the partitioned parent requires while writes continued (a validated CHECK proving the bound, "+
-		"the parent's CHECKs and NOT NULLs, indexes built concurrently, and validated foreign keys: %d steps), then attached it %s in one brief "+
-		"transaction that scanned and built nothing", partition, len(rep.Steps), rep.Bound)
+		"the parent's CHECKs and NOT NULLs, indexes built concurrently, and validated foreign keys: %d steps), then attached it %s %s",
+		partition, len(rep.Steps), rep.Bound, attachTransactionDetail(rep))
 }
 
 // onlineAttachFailureVerdict is the failed verdict for an online attach

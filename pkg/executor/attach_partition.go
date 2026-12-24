@@ -33,7 +33,9 @@ import (
 // locks the ATTACH already holds, so the proofs never outlive it. The run's
 // statement budget bounds the ATTACH all the same: were the server not to
 // take a proof as implying what it proves, the ATTACH would scan under its
-// locks, and past the budget the attempt ends and rolls back.
+// locks, and past the budget the attempt ends and rolls back. Within the
+// budget it attaches, and the step reports the scan, which it reads from
+// the server's notices on the ATTACH's own session (collectAttachNotices).
 
 var (
 	// errAttachProofNotReady is returned when the table's or the DEFAULT
@@ -110,6 +112,10 @@ type attachPartitionResult struct {
 	// dropped are the proofs the step dropped from a table it found
 	// already attached, set on an error too.
 	dropped []attachProof
+	// tableScan and defaultScan say whether the ATTACH the step ran skipped
+	// the scan of the table and of the DEFAULT partition; empty when the
+	// step found the table attached.
+	tableScan, defaultScan AttachScan
 }
 
 // attachPartitionTarget is the reviewed ATTACH and what the run resolved
@@ -120,6 +126,8 @@ type attachPartitionTarget struct {
 	st         statement.Statement
 	searchPath []string
 	parentOID  uint32
+	// parentIsPartition is set when the parent is itself a partition.
+	parentIsPartition bool
 	// bound is the proof on the table being attached. Its table is that
 	// table.
 	bound attachProof
@@ -185,24 +193,27 @@ func (t attachPartitionTarget) validate() error {
 	if err != nil {
 		return fmt.Errorf("parse the attach: %w", err)
 	}
-	if !ok || attach.Bound.Default {
-		return fmt.Errorf("%w: the attach step takes an ATTACH PARTITION ... FOR VALUES", ErrInvariantViolation)
+	if !ok {
+		return fmt.Errorf("%w: the attach step takes an ATTACH PARTITION", ErrInvariantViolation)
+	}
+	if attach.Bound.Default && t.hasDefault() {
+		return fmt.Errorf("%w: an attach of a DEFAULT partition proves no other DEFAULT partition", ErrInvariantViolation)
 	}
 	return nil
 }
 
 // attachPartitionOnline attaches the table to the parent, reading and
-// deciding every call, so a rerun resumes. It first requires the target's
-// proofs to be the CHECKs the statement's bound derives, then:
+// deciding every call, so a rerun resumes:
 //
 //   - a table that is already a partition of the parent under the
 //     statement's bound is found as it stands, and any proof CHECK still on
 //     it, or on the DEFAULT partition, is dropped; under another bound it
 //     is refused, and nothing is dropped;
-//   - a standalone table whose proofs are validated, under a parent whose
-//     DEFAULT partition is the one proved, and that has every index and
-//     foreign key of the parent the ATTACH would otherwise build or
-//     validate, is attached;
+//   - a standalone table is first required to carry the proofs the
+//     statement's bound derives; one whose proofs are validated, under a
+//     parent whose DEFAULT partition is the one proved, and that has every
+//     index and foreign key of the parent the ATTACH would otherwise build
+//     or validate, is attached;
 //   - anything else is refused before any lock is requested.
 //
 // Before the ATTACH requests its locks, the step waits outside the lock
@@ -215,7 +226,10 @@ func (t attachPartitionTarget) validate() error {
 // resolve to the tables the run resolved and decides again as in the first
 // read, runs the ATTACH,
 // proves the table a partition of the parent, and drops the proofs, all
-// under b. The caller holds the parent's advisory table lock (LK-1).
+// under b, on a session of its own opened as pool opens its sessions, and
+// reports whether the ATTACH skipped the scan of the table and of the
+// DEFAULT partition. The caller holds the parent's advisory table lock
+// (LK-1).
 func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPartitionTarget, b Budget,
 	holderWait time.Duration, tracker *progress.Tracker, started attachProofStatementStarted) (attachPartitionResult, error) {
 	if err := t.validate(); err != nil {
@@ -233,26 +247,29 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 	var membership attachMembership
 	var present []attachProof
 	var fkTables []lockedTable
+	var rendered attachPartitions
 	err = tx.read(ctx, "inspect the attach of "+t.bound.qualified(), func(ctx context.Context, q querier) error {
 		var err error
 		if parent, err = attachParent(ctx, q, t.parentOID); err != nil {
 			return err
 		}
-		key, reviewed, err := requireProofsOfBound(ctx, q, t, attach.Bound)
-		if err != nil {
-			return err
-		}
 		if membership, err = readAttachMembership(ctx, q, t.bound); err != nil {
 			return err
 		}
+		// A table already attached is compared by its bound alone: it needs
+		// no proof, and a DEFAULT bound's proof cannot be rendered again
+		// while another partition's detach is pending.
 		if membership.isPartitionOf(t.parentOID) {
-			if err := requireAttachedUnder(ctx, q, key, reviewed, t.bound, membership.bound); err != nil {
+			if err := requireAttachedUnderBound(ctx, q, t.parentOID, attach.Bound, t.bound, membership.bound); err != nil {
 				return err
 			}
 			present, err = presentAttachProofs(ctx, q, t.proofs())
 			return err
 		}
 		if err := membership.requireStandalone(t.bound); err != nil {
+			return err
+		}
+		if rendered, err = requireProofsOfBound(ctx, q, t, attach.Bound); err != nil {
 			return err
 		}
 		facts, err := requireAttachReady(ctx, q, t, nil)
@@ -297,6 +314,7 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 		return attachPartitionResult{}, err
 	}
 	oids := map[uint32]uint32{}
+	var scanFacts attachScanFacts
 	before := func(ctx context.Context, tx pgx.Tx) error {
 		if err := lockAttachTables(ctx, tx, parent, t); err != nil {
 			return err
@@ -331,10 +349,18 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 		if _, err := requireAttachReady(ctx, tx, t, oids); err != nil {
 			return err
 		}
+		// A DEFAULT partition's proof stands on the parent's other
+		// partitions, which the parent's SHARE UPDATE EXCLUSIVE now holds
+		// as they are until the attach commits.
+		if attach.Bound.Default {
+			if err := requireSamePartitions(ctx, tx, t.parentOID, rendered); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.Exec(ctx, dbconn.LocalSearchPath(t.searchPath...)); err != nil {
 			return fmt.Errorf("restore the attach's search_path: %w", err)
 		}
-		return nil
+		return askForScanNotices(ctx, tx)
 	}
 	after := func(ctx context.Context, tx pgx.Tx) error {
 		m, err := readAttachMembership(ctx, tx, t.bound)
@@ -344,6 +370,9 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 		if !m.isPartitionOf(t.parentOID) {
 			return fmt.Errorf("%w: ST-7: %s is not a partition of %s after the attach",
 				ErrInvariantViolation, t.bound.qualified(), qualifiedName(parent.schema, parent.name))
+		}
+		if scanFacts, err = readAttachScanFacts(ctx, tx, t); err != nil {
+			return err
 		}
 		for _, p := range t.proofs() {
 			if err := requireAttachProofState(ctx, tx, p, oids[p.tableOID], attachProofDone); err != nil {
@@ -359,9 +388,13 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 		return nil
 	}
 	reportAttachProofStatement(started, progress.OperationBrief, t.st.SQL())
-	if err := executeBoundedAttemptAs(ctx, pool, t.st, b, t.searchPath, "", before, after); err != nil {
+	notices, err := collectAttachNotices(ctx, pool, func(session *pgx.Conn) error {
+		return executeBoundedAttemptAs(ctx, session, t.st, b, t.searchPath, "", before, after)
+	})
+	if err != nil {
 		return attachPartitionResult{}, fmt.Errorf("attach %s to %s: %w", t.bound.qualified(), qualifiedName(parent.schema, parent.name), err)
 	}
+	tableScan, defaultScan := t.scans(notices, scanFacts)
 	var bound string
 	err = tx.read(ctx, "read the bound of "+t.bound.qualified(), func(ctx context.Context, q querier) error {
 		m, err := readAttachMembership(ctx, q, t.bound)
@@ -371,7 +404,7 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 	if err != nil {
 		return attachPartitionResult{}, err
 	}
-	return attachPartitionResult{action: attachPartitionAttached, bound: bound}, nil
+	return attachPartitionResult{action: attachPartitionAttached, bound: bound, tableScan: tableScan, defaultScan: defaultScan}, nil
 }
 
 // attachParent reads the parent and requires a partitioned table.

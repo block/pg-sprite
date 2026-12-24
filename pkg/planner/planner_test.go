@@ -1240,7 +1240,7 @@ func TestClassifyReferenceRows(t *testing.T) {
 		{"add column inline unique", "ALTER TABLE t ADD COLUMN c int UNIQUE", planner.RouteNative, planner.ReasonSaferIdiom, 0},
 		{"add column inline primary key", "ALTER TABLE t ADD COLUMN c int PRIMARY KEY", planner.RouteNative, planner.ReasonSaferIdiom, 0},
 		{"add column inline foreign key", "ALTER TABLE t ADD COLUMN c int REFERENCES p (id)", planner.RouteNative, planner.ReasonSaferIdiom, 0},
-		{"add column inline check", "ALTER TABLE t ADD COLUMN c int CHECK (c > 0)", planner.RouteNative, planner.ReasonSaferIdiom, 0},
+		{"add column inline check", "ALTER TABLE t ADD COLUMN c int CHECK (c > 0)", planner.RouteNative, planner.ReasonSaferIdiom, 2},
 		{"drop column", "ALTER TABLE t DROP COLUMN age", planner.RouteNative, planner.ReasonMetadataOnly, 0},
 		{"alter type widen varchar", "ALTER TABLE t ALTER COLUMN v50 TYPE varchar(100)", planner.RouteNative, planner.ReasonBinaryCoercible, 0},
 		{"alter type varchar to text", "ALTER TABLE t ALTER COLUMN v50 TYPE text", planner.RouteNative, planner.ReasonBinaryCoercible, 0},
@@ -1934,7 +1934,9 @@ func TestNullFillCandidates(t *testing.T) {
 // rewrites, the type or the default, never from how the default is
 // written. A column the server could not prove, or that no proof was run
 // for, keeps the shape rules, and an expression default there fails closed
-// as unverified. Only a column with no default or a literal one, proven
+// as unverified. A column whose default the proof would not evaluate,
+// because it can read data, fails closed as unverified however its
+// default is written. Only a column with no default or a literal one, proven
 // to add in place without reading rows or running user code, is
 // catalog-only: an expression default is evaluated under the lock, with
 // the session's settings, so the probe's answer does not bound its cost.
@@ -1955,6 +1957,8 @@ func TestClassifyAddColumnByTheProvenRewrite(t *testing.T) {
 		"scope":    statement.AddColumnInPlaceRunsUserCode,
 		"high":     statement.AddColumnUnproven,
 		"capped":   statement.AddColumnUnproven,
+		"secret":   statement.AddColumnDefaultNotProbed,
+		"aliased":  statement.AddColumnDefaultNotProbed,
 	}}
 	cases := []struct {
 		name       string
@@ -2045,6 +2049,20 @@ func TestClassifyAddColumnByTheProvenRewrite(t *testing.T) {
 			sql:        "ALTER TABLE t ADD COLUMN capped bounded DEFAULT 5",
 			route:      planner.RouteCopyAndSwap,
 			reason:     planner.ReasonTypeRewrite,
+			unverified: true,
+		},
+		{
+			name:       "expression default the proof would not evaluate",
+			sql:        "ALTER TABLE t ADD COLUMN secret text DEFAULT current_setting('app.secret')",
+			route:      planner.RouteCopyAndSwap,
+			reason:     planner.ReasonVolatileDefault,
+			unverified: true,
+		},
+		{
+			name:       "constant default through a domain the proof would not evaluate",
+			sql:        "ALTER TABLE t ADD COLUMN aliased plain_text DEFAULT 'x'",
+			route:      planner.RouteCopyAndSwap,
+			reason:     planner.ReasonVolatileDefault,
 			unverified: true,
 		},
 		{

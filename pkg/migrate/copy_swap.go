@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/applier"
@@ -109,7 +110,9 @@ type CopySwapOptions struct {
 	// is built (schemachange.RunOptions.Restart). It must name the
 	// resolved target table as SCHEMA.TABLE, the same way Options.Force
 	// does, so the acknowledgement cannot be left on a script by accident;
-	// a value naming any other table returns [ErrRestartMismatch], an [AcknowledgementMismatchError]. A leftover whose swap already committed is not discarded: the
+	// a value naming any other table returns [ErrRestartMismatch], an [AcknowledgementMismatchError],
+	// and one on a statement that does not route to copy-and-swap returns
+	// [ErrRestartRouteMismatch]. A leftover whose swap already committed is not discarded: the
 	// change is past the point of starting over, and the run is refused
 	// so it can be finished without the acknowledgement. Empty resumes a
 	// leftover, as every run does. Run takes it; RunDesired rejects any
@@ -185,11 +188,12 @@ type CopySwapOptions struct {
 	// CREATE PUBLICATION) take the pool's session lock_timeout, so a host
 	// builds its pool with the same value; the CLI does. A step outside the
 	// cutover whose lock a reader or writer holds past it stops the run
-	// with the server's lock_timeout error (SQLSTATE 55P03) wrapped in the
-	// returned error, leaving the checkpoint row for the next run to
-	// resume from. Zero keeps each step's default, three seconds. A
-	// nonzero Copier.LockTimeout still bounds the copy chunks instead,
-	// since Copier sizes the copy. On an opened route a nonzero value
+	// with code budget-lock-exceeded and the server's lock_timeout error
+	// (SQLSTATE 55P03) wrapped in the returned error, leaving the
+	// checkpoint row for the next run to resume from. Zero keeps each
+	// step's default, three seconds. A nonzero Copier.LockTimeout still
+	// bounds the copy chunks instead, since Copier sizes the copy. On an
+	// opened route a nonzero value
 	// below one millisecond, or not shorter than half the steps'
 	// thirty-second statement timeout, is refused before anything is
 	// read, whatever the statement routes to: the swap waits for the
@@ -991,7 +995,9 @@ func slotBacklogRefusalDetail(table string, backlog *schemachange.SlotBacklogErr
 // executor.OutcomeCode only when no breach rides with it: the Runner's
 // working transactions report the lock seen held by another backend as
 // their own invariant violation, so only the Runner's refused acquisition
-// reaches the code.
+// reaches the code. A step that waited out its lock_timeout, the cutover's
+// last attempt included, is budget-lock-exceeded, as a native step's lock
+// wait is (runnerOutcomeCode); it outranks only the fallback.
 func copySwapFailureCode(err error) executor.Code {
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
@@ -1011,8 +1017,42 @@ func copySwapFailureCode(err error) executor.Code {
 	case errors.Is(err, decode.ErrSlotLagCeiling):
 		return executor.CodeSlotLagExceeded
 	default:
-		return executor.OutcomeCode(err)
+		return runnerOutcomeCode(err)
 	}
+}
+
+// runnerOutcomeCode is the code of a Runner error none of the
+// copy-and-swap conditions above claims: executor.OutcomeCode's, except
+// that a lock wait the server cut off at lock_timeout, which the executor
+// leaves to its execution-failed fallback because its own steps type that
+// wait before returning it, is budget-lock-exceeded. Every typed code the
+// executor names outranks it.
+func runnerOutcomeCode(err error) executor.Code {
+	code := executor.OutcomeCode(err)
+	if code != executor.CodeExecutionFailed {
+		return code
+	}
+	if waitedOutLockTimeout(err) {
+		return executor.CodeBudgetLockExceeded
+	}
+	return code
+}
+
+// sqlstateLockNotAvailable is the SQLSTATE PostgreSQL raises when a lock
+// request waits out lock_timeout.
+const sqlstateLockNotAvailable = "55P03"
+
+// waitedOutLockTimeout reports whether the run stopped because a step's
+// lock request waited out lock_timeout behind another session: the
+// server's 55P03 from the shadow build, the write fence, a copy,
+// verification, or flush transaction, the old-table drop, or the
+// cutover's last attempt inside its *schemachange.LockRetriesExhaustedError.
+// A native step reports the same wait as an *executor.BudgetError on the
+// lock; the Runner returns the server's error as it stands. A deadlock
+// (40P01) and a statement timeout (57014) are not lock budget stops.
+func waitedOutLockTimeout(err error) bool {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	return ok && pgErr.Code == sqlstateLockNotAvailable
 }
 
 // copySwapFailureCause is the typed cause that narrows a failed verdict's

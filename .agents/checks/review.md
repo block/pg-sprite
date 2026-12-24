@@ -16,9 +16,9 @@ the reviewer's distillation.
 - Core packages: every loop, queue, retry, and wait must be bounded. An unbounded anything in
   a core package is a review-blocking defect.
 - Dangerous APIs accept proof types (`statement.Statement`, `statement.DesiredSchema`,
-  `preflight.PreflightedTable`, `preflight.AbsentTarget`, `preflight.AbsentType`, `preflight.CreationRole`,
-  `preflight.PrivilegedRole`, `preflight.CopySwapShape`, `preflight.CopySwapTarget`,
-  `preflight.GoneTable`, `schemachange.BuiltShadow`, `checksum.VerifiedShadow`, `checksum.CleanWatermark`,
+  `preflight.PreflightedTable`, `preflight.AbsentTarget`, `preflight.AbsentType`, `preflight.AbsentExtension`,
+  `preflight.CreationRole`, `preflight.PrivilegedRole`, `preflight.CopySwapShape`, `preflight.CopySwapTarget`,
+  `preflight.GoneTable`, `preflight.DroppedSource`, `schemachange.BuiltShadow`, `checksum.VerifiedShadow`, `checksum.CleanWatermark`,
   `dbconn.TableLock`) with package-private constructors — never a
   raw string or bool that a caller could fabricate. Core code re-verifies its own
   preconditions; it never trusts that the planner or CLI checked.
@@ -32,9 +32,17 @@ the reviewer's distillation.
   type plan reaches the database only as `ALTER TYPE ... ADD VALUE` statements run through
   the imperative pipeline (`preflight.CheckEnumTarget`, ST-7 confirmation), never as SQL
   built and executed beside it.
+- `statement.DesiredExtension` is a declaration, never an execution input: a desired extension
+  plan reaches the database only as a `CREATE EXTENSION` run through the imperative pipeline
+  (`preflight.CheckExtensionAbsent`, ST-7 confirmation), never as SQL built and executed beside it.
 - `statement.DesiredSequence` is a declaration, never an execution input: a desired sequence
   plan reaches the database only as a `CREATE SEQUENCE` run through the imperative pipeline
   (`preflight.CheckTableAbsent`, ST-7 confirmation), never as SQL built and executed beside it.
+- `statement.DesiredPartitions` is a declaration, never an execution input: a desired
+  partitions plan reaches the database only as `CREATE TABLE ... PARTITION OF` statements run
+  through the imperative online create of a partition (`executor.CreatePartitionOnline`),
+  never as SQL built and executed beside it, and it never drops, detaches, or re-bounds a
+  live partition.
 - Invariant enforcement points carry a `// INV: <id>` comment matching
   [docs/invariants.md](../../docs/invariants.md); violations use `ErrInvariantViolation`
   naming the ID and abort fail-closed — never a warning, never retried.
