@@ -221,6 +221,7 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		}},
 		StandingRun:        &verdict.StandingRun{Shadow: `"public"."_pgsprite_0000000000000000_new"`, Hold: verdict.StandingHoldSlot, Slot: "pgsprite_x", Publication: `"pgsprite_x"`, Phase: "verifying"},
 		PartitionedIndexes: []preflight.PartitionedIndex{{Name: `"public"."t_pkey"`, Kind: preflight.PartitionedIndexConstraint, Constraint: `"t_pkey"`}},
+		RetypeIndexCopies:  []string{`"public"."pgsprite_retype_0123456789abcdef_p16423"`},
 		RefusedStatements: []verdict.RefusedStatement{
 			{Statement: 2, Line: 6, Column: 1, Detail: "statement kind not allowed in a desired schema: COMMENT ON TABLE t IS 'x'"},
 			{Statement: 3, Line: 8, Column: 3, Detail: "statement kind not allowed in a desired schema: CREATE FUNCTION f() ..."},

@@ -86,7 +86,9 @@ type RetypedPartitionedIndex struct {
 //     commits only once each partitioned index is valid.
 //
 // A failure before the commit changes nothing but the copies, which a rerun
-// of the same statement finds and keeps. The pool must come from pkg/dbconn
+// of the same statement finds and keeps; once the run read the partitioned
+// indexes, the error is a *PartitionedRetypeStoppedError naming each copy
+// that stands, unless none does. The pool must come from pkg/dbconn
 // and hold at least two connections, the concurrent build's minimum.
 func RetypePartitionedColumn(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, pt preflight.PreflightedTable, st statement.Statement,
 	b Budget, retry RetryPolicy, cb ConcurrentBudget, at RunStep) (PartitionedRetypeReport, error) {
@@ -122,13 +124,14 @@ func RetypePartitionedColumn(ctx context.Context, cfg dbconn.Config, pool *pgxpo
 	if at.Tracker != nil {
 		start = at.Tracker.Now()
 	}
+	var stop retypeStop
 	err = runUnderParentLock(ctx, cfg, pool, pt.Schema(), pt.Table(), "the partitioned retype", func(lockedCtx context.Context) error {
 		var runErr error
-		rep, runErr = runPartitionedRetype(lockedCtx, pool, pt, st, columns, b, retry, cb, at)
+		rep, stop, runErr = runPartitionedRetype(lockedCtx, pool, pt, st, columns, b, retry, cb, at)
 		return runErr
 	})
 	if err != nil {
-		return PartitionedRetypeReport{}, err
+		return PartitionedRetypeReport{}, stop.withCopies(ctx, pool, err)
 	}
 	rep.Duration = elapsedSince(at.Tracker, start)
 	return rep, nil
@@ -151,13 +154,20 @@ func admitPartitionedRetype(st statement.Statement, pt preflight.PreflightedTabl
 	return retypedColumns(st)
 }
 
-// runPartitionedRetype is the retype under the parent's lock.
+// runPartitionedRetype is the retype under the parent's lock. It also
+// returns what it knows of its copies, for the error of a stop.
 func runPartitionedRetype(ctx context.Context, pool *pgxpool.Pool, pt preflight.PreflightedTable, st statement.Statement, columns []string,
-	b Budget, retry RetryPolicy, cb ConcurrentBudget, at RunStep) (PartitionedRetypeReport, error) {
+	b Budget, retry RetryPolicy, cb ConcurrentBudget, at RunStep) (PartitionedRetypeReport, retypeStop, error) {
 	var rep PartitionedRetypeReport
+	var stop retypeStop
 	tableOID, indexes, err := carriableRetypeTrees(ctx, pool, st, columns)
+	// A shape refusal still returns the trees it read, so the stop names
+	// the copies an earlier run left on them.
+	for _, idx := range indexes {
+		stop.roots = append(stop.roots, idx.root())
+	}
 	if err != nil {
-		return rep, err
+		return rep, stop, err
 	}
 
 	swap := retypeSwap{tableOID: tableOID, schema: pt.Schema(), table: pt.Table(), columns: columns,
@@ -165,8 +175,9 @@ func runPartitionedRetype(ctx context.Context, pool *pgxpool.Pool, pt preflight.
 	for _, idx := range indexes {
 		root := idx.root()
 		built, err := buildRetypeIndexCopies(ctx, pool, root.schema, root.name, cb, at.Tracker)
+		stop.known = append(stop.known, built...)
 		if err != nil {
-			return rep, err
+			return rep, stop, err
 		}
 		swap.addCopies(root, built)
 		rep.Indexes = append(rep.Indexes, retypedIndex(root, built))
@@ -177,12 +188,12 @@ func runPartitionedRetype(ctx context.Context, pool *pgxpool.Pool, pt preflight.
 	}
 	locked, err := nativeLockedTables(st, pt.Schema(), pt.Table())
 	if err != nil {
-		return rep, err
+		return rep, stop, err
 	}
 	// INV: LK-2 — the swap requests its lock once no long-lived reader or
 	// writer holds one on the tree, as every native step does.
 	if err := awaitLockQueue(ctx, pool, locked, retry.HolderWait, systemHolderWaitClock(), trackerHolderWaitReport(at.Tracker)); err != nil {
-		return rep, err
+		return rep, stop, err
 	}
 	err = executeWithLockRetryObserved(ctx, retry, func(ctx context.Context) error {
 		return executeBoundedAttemptAs(ctx, pool, st, b, swap.searchPath, "", swap.before, swap.after)
@@ -191,7 +202,7 @@ func runPartitionedRetype(ctx context.Context, pool *pgxpool.Pool, pt preflight.
 			at.Tracker.SetAttempt(attempt)
 		}
 	})
-	return rep, err
+	return rep, stop, err
 }
 
 // retypedIndex is the report entry for the partitioned index root and its

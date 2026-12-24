@@ -128,6 +128,7 @@ func TestRunRetypesAParentColumnAPartitionedIndexReadsOnline(t *testing.T) {
 	require.NoError(t, pool.QueryRow(t.Context(), `SELECT indisvalid FROM pg_index WHERE indexrelid = format('%I.orders_note_idx', $1::text)::regclass`,
 		schema).Scan(&valid))
 	assert.True(t, valid, "the partitioned index is valid")
+	assert.Nil(t, v.RetypeIndexCopies, "every copy was attached, so none is named as left")
 	assert.Equal(t, []string{"orders_2026_note_idx", "orders_2026_pkey", "orders_2027_note_idx", "orders_2027_pkey"},
 		partitionIndexNames(t, pool, schema), "each partition index keeps its name")
 	// The retype deleted the column's statistics, and autovacuum never
