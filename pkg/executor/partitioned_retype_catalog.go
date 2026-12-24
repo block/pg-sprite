@@ -120,20 +120,25 @@ func retypeTableOID(ctx context.Context, q querier, schema, table string) (uint3
 
 // carriableRetypeTrees reads the partitioned table st alters and the tree of
 // every partitioned index a retype of columns rebuilds, and refuses, with
-// ErrRetypeIndexShape, a tree the swap cannot carry across. A refusal still
-// returns the table and the trees it read, so the retype can name the copies
-// an earlier run left on them.
+// ErrRetypeIndexShape, a tree the swap cannot carry across and a partition
+// index the retype would rebuild (requireNoRebuiltPartitionIndex). A refusal
+// still returns the table and the trees it read, so the retype can name the
+// copies an earlier run left on them.
 func carriableRetypeTrees(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, columns []string) (uint32, []retypeIndexTree, error) {
 	var (
 		tableOID uint32
 		indexes  []retypeIndexTree
+		rebuilt  []rebuiltPartitionIndex
 	)
 	err := briefTx{pool: pool}.read(ctx, "read the partitioned indexes "+st.SQL()+" rebuilds", func(ctx context.Context, q querier) error {
 		var err error
 		if tableOID, err = retypeTableOID(ctx, q, st.Schema(), st.Table()); err != nil {
 			return err
 		}
-		indexes, err = readRetypeIndexTrees(ctx, q, tableOID, columns)
+		if indexes, err = readRetypeIndexTrees(ctx, q, tableOID, columns); err != nil {
+			return err
+		}
+		rebuilt, err = readRebuiltPartitionIndexes(ctx, q, tableOID, columns)
 		return err
 	})
 	if err != nil {
@@ -147,7 +152,7 @@ func carriableRetypeTrees(ctx context.Context, pool *pgxpool.Pool, st statement.
 			return tableOID, indexes, err
 		}
 	}
-	return tableOID, indexes, nil
+	return tableOID, indexes, refuseRebuiltPartitionIndex(rebuilt, columns)
 }
 
 // retypeIndexRootsSQL selects, in name order, every partitioned index on the

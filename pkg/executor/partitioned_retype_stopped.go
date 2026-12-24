@@ -10,6 +10,8 @@ package executor
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -49,9 +51,13 @@ type PartitionedRetypeStoppedError struct {
 	Err error
 	// Copies lists, in tree order, each copy of a partitioned index the
 	// retype carries across that stands on its leaf partition, attached to
-	// nothing, valid or not: the copies this run built or found, and any an
-	// earlier run left that this run had not reached. A rerun of the same
-	// statement reuses each valid one.
+	// nothing, valid or not, with that index's definition: the copies this
+	// run built or found, and any an earlier run left that this run had not
+	// reached. It also lists any index a recovery quarantined on such a
+	// partition, and, after those, a copy this run built or found whose
+	// partition has left the tree. A rerun of the same statement reuses each
+	// valid copy on a partition still in the tree, and drops the
+	// quarantined ones.
 	Copies []PartitionedRetypeCopy
 	// ReadBack is why Copies may be incomplete or name a copy already gone:
 	// the catalog could not be read, so Copies lists the copies this run
@@ -92,21 +98,28 @@ func (s retypeStop) withCopies(ctx context.Context, pool *pgxpool.Pool, err erro
 }
 
 // standingCopies reads, for each partitioned index, the index under its copy
-// name on each leaf partition the tree holds now, and keeps those that are
-// an index on that partition attached to nothing. When the read fails, the
-// copies the run built or found are returned with the error.
+// name on each leaf partition the tree holds now, keeping each one that is a
+// copy of that partitioned index (standingCopiesOf), then each copy the run
+// built or found that still stands where it was built though its partition
+// left the tree. When the read fails, the copies the run built or found are
+// returned with the error.
 func (s retypeStop) standingCopies(ctx context.Context, tx briefTx) ([]PartitionedRetypeCopy, error) {
 	var out []PartitionedRetypeCopy
 	err := tx.read(ctx, "read back the index copies the retype left", func(ctx context.Context, q querier) error {
 		out = nil
+		// A leaf's quarantined indexes are read for every partitioned
+		// index over it, and listed once.
+		listed := map[uint32]bool{}
 		for _, root := range s.roots {
 			copies, err := standingCopiesOf(ctx, q, root)
 			if err != nil {
 				return err
 			}
-			out = append(out, copies...)
+			out = appendUnlisted(out, listed, copies)
 		}
-		return nil
+		left, err := s.knownCopiesOutsideTheTree(ctx, q, listed)
+		out = append(out, left...)
+		return err
 	})
 	if err == nil {
 		return out, nil
@@ -118,9 +131,39 @@ func (s retypeStop) standingCopies(ctx context.Context, tx briefTx) ([]Partition
 	return out, err
 }
 
-// standingCopiesOf reads the copies of the partitioned index root that
-// stand on the leaf partitions its table holds now, in tree order.
+// appendUnlisted appends to out each of copies whose OID listed lacks, and
+// records it in listed.
+func appendUnlisted(out []PartitionedRetypeCopy, listed map[uint32]bool, copies []PartitionedRetypeCopy) []PartitionedRetypeCopy {
+	for _, cp := range copies {
+		if !listed[cp.OID] {
+			listed[cp.OID] = true
+			out = append(out, cp)
+		}
+	}
+	return out
+}
+
+// standingCopiesOf reads, in tree order, the copies of the partitioned index
+// root that stand on the leaf partitions its table holds now: an index
+// under the copy name that judgeIndexOccupant takes for a copy of root's
+// definition, valid or not, and any index a recovery quarantined on such a
+// partition, which a rerun's copy step drops. An index of another
+// definition, or one that backs a constraint, under the copy name is not
+// the retype's and is left out. A root that is gone fails the read, since
+// its definition decides which occupant is a copy.
 func standingCopiesOf(ctx context.Context, q querier, root retypeIndexNode) ([]PartitionedRetypeCopy, error) {
+	facts, found, err := relationByOID(ctx, q, root.oid)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("%w: index %s is gone", ErrRetypeTreeChanged, root.qualified())
+	}
+	key, err := facts.definitionKey()
+	if err != nil {
+		return nil, err
+	}
+	r := copyReader{q: q, root: root, key: key}
 	tree, err := listPartitionTree(ctx, q, root.tableOID)
 	if err != nil {
 		return nil, err
@@ -130,11 +173,65 @@ func standingCopiesOf(ctx context.Context, q querier, root retypeIndexNode) ([]P
 		if node.subPartitioned() {
 			continue
 		}
-		cur, found, err := relationByName(ctx, q, node.schema, retypeCopyName(root.schema, root.name, node.oid))
+		copies, err := r.onLeaf(ctx, node)
 		if err != nil {
 			return nil, err
 		}
-		if found && standsOn(cur, node) {
+		out = append(out, copies...)
+	}
+	return out, nil
+}
+
+// copyReader reads back, on q, the copies of the partitioned index root,
+// whose definition key is key.
+type copyReader struct {
+	q    querier
+	root retypeIndexNode
+	key  string
+}
+
+// onLeaf reads the copy of the root under its copy name on the leaf node,
+// when the occupant is one, and the indexes a recovery quarantined there.
+func (r copyReader) onLeaf(ctx context.Context, node partitionNode) ([]PartitionedRetypeCopy, error) {
+	var out []PartitionedRetypeCopy
+	cur, found, err := relationByName(ctx, r.q, node.schema, retypeCopyName(r.root.schema, r.root.name, node.oid))
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		_, err := judgeIndexOccupant(cur, node, "i", r.key)
+		switch {
+		case err == nil:
+			out = append(out, retypeCopyLeft(cur))
+		case !errors.Is(err, ErrPartitionedIndexNameTaken):
+			return nil, err
+		}
+	}
+	quarantined, err := listDroppableQuarantinedIndexes(ctx, r.q, indexTarget{tableOID: node.oid, schema: node.schema, table: node.name})
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range quarantined {
+		out = append(out, retypeCopyLeft(relationFacts{oid: entry.oid, schema: node.schema, name: quarantineName(entry.oid), tableName: node.name}))
+	}
+	return out, nil
+}
+
+// knownCopiesOutsideTheTree reads again, by OID, each copy the run built or
+// found whose OID listed, the copies read through the tree, lacks, and
+// keeps those still standing on the partition they were built on, attached
+// to nothing: the copies on a partition detached since.
+func (s retypeStop) knownCopiesOutsideTheTree(ctx context.Context, q querier, listed map[uint32]bool) ([]PartitionedRetypeCopy, error) {
+	var out []PartitionedRetypeCopy
+	for _, cp := range s.known {
+		if listed[cp.index.oid] {
+			continue
+		}
+		cur, found, err := relationByOID(ctx, q, cp.index.oid)
+		if err != nil {
+			return nil, err
+		}
+		if found && standsOn(cur, cp.partition) {
 			out = append(out, retypeCopyLeft(cur))
 		}
 	}

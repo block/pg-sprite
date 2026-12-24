@@ -129,6 +129,9 @@ func (s *retypeSwap) before(ctx context.Context, tx pgx.Tx) error {
 	if err := s.requireCovered(ctx, tx, trees); err != nil {
 		return err
 	}
+	if err := requireNoRebuiltPartitionIndex(ctx, tx, s.tableOID, s.columns); err != nil {
+		return err
+	}
 	if s.filenodes, err = readTreeIndexFilenodes(ctx, tx, s.tableOID, trees); err != nil {
 		return err
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/plan"
+	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/statement"
@@ -116,9 +117,7 @@ func partitionedRetype(ctx context.Context, pool *pgxpool.Pool, st statement.Sta
 	elapsed := time.Since(start)
 	if err != nil {
 		if executor.OutcomeCode(err) == executor.CodePartitionedRetypeIndexShape {
-			v := refusedVerdict(st, partitionedIndexRebuildRefusal(), partitionedRetypeShapeDetail(qualified(st), err))
-			v.PartitionedIndexes = plan.RebuiltPartitionedIndexes(rs.Decisions)
-			v.RetypeIndexCopies = retypeCopyNames(err)
+			v := partitionedRetypeShapeVerdict(st, rs.Decisions, err)
 			logger.Debug("online partitioned retype refused", "reason", string(v.Reason), "cause", string(v.Cause), "elapsed", elapsed)
 			return v, nil
 		}
@@ -137,6 +136,41 @@ func partitionedRetype(ctx context.Context, pool *pgxpool.Pool, st statement.Sta
 		// native retype does.
 		StatisticsRefresh: refreshRetypedStatistics(ctx, pool, pt, st, opts.Budget.Brief, logger),
 	}, nil
+}
+
+// AdmitPartitionedRetypeCatalog is the catalog half of the online
+// partitioned retype's admission for the imperative dry run, for st, which
+// plan.RoutePartitionedRetype routed to the partitioned-retype execution
+// with decisions: it reads the partitioned indexes and partition indexes
+// the retype rebuilds from the live catalog on pool
+// (executor.AdmitPartitionedRetype), and refuses a shape the retype cannot
+// carry across with the verdict [Run] ends in when the retype refuses it
+// before it builds the first copy. The retype reads the same again under
+// its table lock, and that reading decides. schema, the verdict, the
+// boolean, and the error mean what they mean for [AdmitRoutedSteps].
+func AdmitPartitionedRetypeCatalog(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema string, decisions []planner.Decision) (verdict.Verdict, bool, error) {
+	target, err := resolveAdmissionTarget(st, schema, "admit the online partitioned retype")
+	if err != nil {
+		return verdict.Verdict{}, false, err
+	}
+	err = executor.AdmitPartitionedRetype(ctx, pool, target.SQL())
+	if err == nil {
+		return verdict.Verdict{}, false, nil
+	}
+	if executor.OutcomeCode(err) != executor.CodePartitionedRetypeIndexShape {
+		return verdict.Verdict{}, false, err
+	}
+	return partitionedRetypeShapeVerdict(target, decisions, err), true, nil
+}
+
+// partitionedRetypeShapeVerdict is the refusal of st, whose decisions name
+// the partitioned indexes it rebuilds, when the online partitioned retype
+// cannot carry an index across (err).
+func partitionedRetypeShapeVerdict(st statement.Statement, decisions []planner.Decision, err error) verdict.Verdict {
+	v := refusedVerdict(st, partitionedIndexRebuildRefusal(), partitionedRetypeShapeDetail(qualified(st), err))
+	v.PartitionedIndexes = plan.RebuiltPartitionedIndexes(decisions)
+	v.RetypeIndexCopies = retypeCopyNames(err)
+	return v
 }
 
 // partitionedRetypeShapeDetail is the refusal's prose for a partitioned

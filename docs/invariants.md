@@ -901,7 +901,11 @@ step's `ADD ... NOT VALID` request their locks under `lock_timeout` without this
 partitioned retype's swap (`pkg/executor/partitioned_retype_swap.go`: its one `ACCESS EXCLUSIVE`
 window on the tree is a bounded native attempt whose transaction drops the partitioned indexes,
 runs the `ALTER`, and attaches the copies, and rolls back when the statement rebuilt or dropped an
-index it must keep, so the window holds only catalog changes;
+index it must keep, so the window builds no index; it refuses a partition's own index the `ALTER` would
+rebuild before the first copy and again under the lock (`pkg/executor/partitioned_retype_partition_indexes.go`;
+`TestRetypeSwapRefusesAPartitionIndexAddedAfterTheCopies`), and the one scan it can hold is the `ALTER`'s
+check of a validated `CHECK` on the column against every row, which a relabel on a plain table runs
+too, under the attempt's `statement_timeout`;
 `TestRetypePartitionedColumnRollsBackARetypeThatRebuildsTheCopies`) first requests its lock, it waits outside the lock queue while a reader or writer that has held a conflicting
 lock on a table the step locks, across two reads of `pg_locks`, keeps holding it, for at most
 `RetryPolicy.HolderWait` (30 s in `DefaultRetryPolicy`), one deadline bounding the wait and its reads, then
