@@ -145,6 +145,10 @@ func (o ChunkerOptions) validate() error {
 // boundary query a Next in progress is running.
 type Chunker struct {
 	target preflight.CopySwapTarget
+	// source is the relation the boundaries are read from, in the target's
+	// schema: the target itself, or for a partition tree's root the one
+	// partition being copied, which holds the rows.
+	source string
 	opts   ChunkerOptions
 
 	// nextMu serializes Next so consecutive chunks are cut from consecutive
@@ -161,6 +165,13 @@ type Chunker struct {
 // NewChunker returns a chunker that resumes after from, or covers the whole
 // key space when from is the zero watermark. It rejects a zero proof.
 func NewChunker(target preflight.CopySwapTarget, from Watermark, opts ChunkerOptions) (*Chunker, error) {
+	return newChunker(target, target.Table(), from, opts)
+}
+
+// newChunker is NewChunker reading the boundaries from source, a relation
+// in the target's schema: the copier of a partition tree cuts the
+// partition it copies.
+func newChunker(target preflight.CopySwapTarget, source string, from Watermark, opts ChunkerOptions) (*Chunker, error) {
 	// INV: ST-6
 	if target.Table() == "" {
 		return nil, refuse(CauseProofEmpty, nil, "copy-and-swap target proof is empty")
@@ -169,7 +180,7 @@ func NewChunker(target preflight.CopySwapTarget, from Watermark, opts ChunkerOpt
 	if err := opts.validate(); err != nil {
 		return nil, err
 	}
-	c := &Chunker{target: target, opts: opts, rows: opts.InitialRows}
+	c := &Chunker{target: target, source: source, opts: opts, rows: opts.InitialRows}
 	c.next, c.done = startAfter(from)
 	return c, nil
 }
@@ -234,7 +245,7 @@ func (c *Chunker) Next(ctx context.Context, db dbconn.RowQuerier) (chunk Chunk, 
 	}
 	chunk, err = NewChunk(lower, upper)
 	if err != nil {
-		return Chunk{}, false, refuse(CauseFrontierBroken, []error{err}, "chunk boundary on %s.%s", c.target.Schema(), c.target.Table())
+		return Chunk{}, false, refuse(CauseFrontierBroken, []error{err}, "chunk boundary on %s.%s", c.target.Schema(), c.source)
 	}
 	chunk.rows = rows
 	c.advance(upper)
@@ -268,35 +279,35 @@ func (c *Chunker) advance(upper int64) {
 // the final one and is open above.
 func (c *Chunker) boundary(ctx context.Context, db dbconn.RowQuerier, lower, rows int64) (int64, error) {
 	var upper *int64
-	err := db.QueryRow(ctx, boundarySQL(c.target), lower, rows-1).Scan(&upper)
+	err := db.QueryRow(ctx, boundarySQL(c.target, c.source), lower, rows-1).Scan(&upper)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// INV: CO-4
 		return math.MaxInt64, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("cut chunk boundary on %s.%s from %d: %w", c.target.Schema(), c.target.Table(), lower, err)
+		return 0, fmt.Errorf("cut chunk boundary on %s.%s from %d: %w", c.target.Schema(), c.source, lower, err)
 	}
 	if upper == nil {
 		// INV: ST-6
 		// The key column is a primary key and can never be NULL; a NULL here is
 		// a table that is not the one the proof described.
-		return 0, refuse(CauseRelationReplaced, nil, "chunk boundary on %s.%s from %d is NULL", c.target.Schema(), c.target.Table(), lower)
+		return 0, refuse(CauseRelationReplaced, nil, "chunk boundary on %s.%s from %d is NULL", c.target.Schema(), c.source, lower)
 	}
 	return *upper, nil
 }
 
-// boundarySQL is the keyset boundary query: with $1 the chunk's lower bound
-// and $2 one less than the chunk's row count, it returns the key that makes
+// boundarySQL is the keyset boundary query over source: with $1 the
+// chunk's lower bound and $2 one less than the chunk's row count, it returns the key that makes
 // the chunk hold exactly that many rows, or no row when fewer remain. The
 // parameters are declared bigint whatever the key's integer type: without
 // the cast PostgreSQL would infer $1 as the key's type and a bound outside a
 // smallint or integer key's range could not be sent at all. The integer
 // operator family compares bigint against every integer key type, so the
 // primary-key index still serves the query.
-func boundarySQL(target preflight.CopySwapTarget) string {
+func boundarySQL(target preflight.CopySwapTarget, source string) string {
 	key := pgx.Identifier{target.PKColumn()}.Sanitize()
 	return "SELECT " + key +
-		" FROM " + pgx.Identifier{target.Schema(), target.Table()}.Sanitize() +
+		" FROM " + pgx.Identifier{target.Schema(), source}.Sanitize() +
 		" WHERE " + key + " >= $1::bigint" +
 		" ORDER BY " + key +
 		" OFFSET $2::bigint LIMIT 1"
