@@ -50,6 +50,22 @@ func TestRowTypeOpsKeepsRealChanges(t *testing.T) {
     ALTER COLUMN name TYPE varchar(100)`))
 }
 
+// A rename of a column the table has to a free name changes the row type;
+// a rename of a missing column, or onto a column the table has, is refused
+// by the server and changes nothing.
+func TestRowTypeOpsKeepsOnlyARenameTheServerRuns(t *testing.T) {
+	ops, err := statement.ParseOps(`ALTER TABLE orders RENAME COLUMN legacy TO memo`)
+	require.NoError(t, err)
+	kept := planner.RowTypeOps(ops, ordersFacts())
+	require.Len(t, kept, 1)
+	assert.Equal(t, statement.OpRenameColumn, kept[0].Kind)
+	assert.Equal(t, "legacy", kept[0].Column)
+	assert.Equal(t, "memo", kept[0].Name)
+
+	assert.Empty(t, rowTypeOpsOf(t, `ALTER TABLE orders RENAME COLUMN nonexistent TO memo`))
+	assert.Empty(t, rowTypeOpsOf(t, `ALTER TABLE orders RENAME COLUMN legacy TO qty`))
+}
+
 // ADD COLUMN IF NOT EXISTS of a column the table has and DROP COLUMN IF
 // EXISTS of one it lacks are skipped by the server, so neither changes the
 // row type.

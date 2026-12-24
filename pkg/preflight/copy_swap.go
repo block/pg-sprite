@@ -20,11 +20,15 @@ type copySwapShape struct {
 	pkType                            PKType
 	ownerRole                         string
 	oid                               uint32
+	// tree is set when CheckCopySwapTree proved the table, the root of a
+	// declarative partition tree, rather than CheckCopySwapShape a plain table.
+	tree bool
 }
 
 // CopySwapShape proves that a table has the shape the copy-and-swap route
 // supports and that the connected role holds the copy-and-swap tier against
-// it. It is minted only by CheckCopySwapShape and is the sole admission to
+// it. It is minted only by CheckCopySwapShape, or by CheckCopySwapTree for
+// a tree root, and is the sole admission to
 // CheckCopySwapEnvironment, which mints the CopySwapTarget every writing
 // step requires: the three checks cannot be reordered or skipped by type.
 // The role proof's replication bit lives here, not on the shared facts, so
@@ -98,5 +102,14 @@ func (s copySwapShape) OID() uint32 { return s.oid }
 // Tier 3 privilege check proved for the connected role.
 func (s copySwapShape) OwnerRole() string { return s.ownerRole }
 
-// zero reports whether the shape was never minted by CheckCopySwapShape.
+// Tree reports that the proof was minted by CheckCopySwapTree for the root
+// of a declarative partition tree, whose rows live in its partitions, and
+// not by CheckCopySwapShape for a plain table. A step that reads or writes
+// the target as one relation must refuse a tree proof: a partitioned root
+// holds no rows of its own. RecheckCopySwapShape, and so BuildShadow,
+// refuses one.
+func (s copySwapShape) Tree() bool { return s.tree }
+
+// zero reports whether the shape was never minted by CheckCopySwapShape or
+// CheckCopySwapTree.
 func (s copySwapShape) zero() bool { return s.table == "" || s.oid == 0 }

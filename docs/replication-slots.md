@@ -385,9 +385,11 @@ finishes it ([Abandon a stopped copy-and-swap run](cli.md#abandon-a-stopped-copy
 It works after the table itself was dropped too: the slot's name derives from the
 database, schema, and table names, so `pg-sprite discard public.orders` still finds and drops
 the slot, its publication (which `DROP TABLE` leaves publishing nothing), the shadow, and the
-row. Only this discard drops a pg-sprite publication that publishes no table, since only it has
-proven the table gone; `reap`, `--restart`, and a discard of a table that stands refuse one, as
-an operator emptying it by hand leaves it the same way. A library caller discards with `Runner.DiscardByName`, which the command calls and which
+row. A discard or `--restart` of a stopped live run whose table was dropped and made again
+under the name drops that publication too, since the run's checkpoint row records its source
+by OID and no relation bears it any more. Otherwise a pg-sprite publication that publishes no
+table is refused: `reap`, and a discard or `--restart` whose run's source still stands or whose
+row is gone, cannot tell it from one an operator emptied by hand. A library caller discards with `Runner.DiscardByName`, which the command calls and which
 proves the name itself and calls `Runner.Discard` for a table that stands or
 `Runner.DiscardGone` for a table that no longer exists.
 

@@ -219,13 +219,20 @@ func ReplaceSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, tar
 }
 
 // decodingName is the target's derived slot and publication name, refused
-// before anything is created or dropped for a target that cannot have one.
+// before anything is created, dropped, or opened for a target that cannot
+// have one. A partition tree's root is refused: its publication emits each
+// partition's changes under the partition's own name, and the stream reads
+// changes of the target relation alone.
 func decodingName(target preflight.CopySwapTarget) (string, error) {
 	if target.Table() == "" {
 		return "", fmt.Errorf("%w: ST-3: zero copy-and-swap target", ErrInvariantViolation)
 	}
 	if !target.DecodesWAL() {
 		return "", fmt.Errorf("%w: ST-3: the target's environment was not verified for a run that decodes WAL", ErrInvariantViolation)
+	}
+	if target.Tree() {
+		return "", fmt.Errorf("%w: ST-3: %s.%s is a partition tree's root, whose changes are not decoded",
+			ErrInvariantViolation, target.Schema(), target.Table())
 	}
 	name := target.DecodingName()
 	if !slotNamePattern.MatchString(name) {

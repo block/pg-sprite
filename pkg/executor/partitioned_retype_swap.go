@@ -22,11 +22,12 @@ import (
 // under the same name, with ON ONLY, gives each sub-partitioned partition
 // its ON ONLY index under the name it had, and attaches each leaf's copy,
 // renamed to the name of the index it replaces. Every drop, create, and
-// attach is metadata only, so nothing in the transaction scans or builds,
-// but each costs round trips while the tree's ACCESS EXCLUSIVE lock is
-// held: a catalog read, a rename, and an attach for every leaf of every
-// partitioned index, so the window grows linearly with leaves times
-// indexes.
+// attach is metadata only, so nothing in the transaction scans or builds.
+// The round trips under the tree's ACCESS EXCLUSIVE lock do not grow with
+// the leaves: one statement reads every copy, and each partitioned index's
+// creates, renames, attaches, and comments go to the server as one batch.
+// The server still runs a rename and an attach for every leaf, so the
+// window grows with the leaves only by that work.
 //
 // The partitioned indexes are created again from definitions that name no
 // tablespace, so the transaction pins default_tablespace to the database's
@@ -39,13 +40,62 @@ type retypeSwap struct {
 	tableOID      uint32
 	schema, table string
 	columns       []string
-	// copies maps each partitioned index's OID to its copies.
+	// copies maps each partitioned index's OID to its copies, and builtFor
+	// to its qualified name as the run read it when it built them, which
+	// names an index the swap no longer finds.
 	copies     map[uint32][]retypeIndexCopy
+	builtFor   map[uint32]string
 	searchPath []string
 
 	// Read by before, under the tree's lock, for after.
 	trees     []retypeIndexTree
 	filenodes map[string]uint32
+}
+
+// addCopies records the copies the run built for the partitioned index
+// root, under its OID, with the name the run read it by.
+func (s *retypeSwap) addCopies(root retypeIndexNode, copies []retypeIndexCopy) {
+	if s.copies == nil {
+		s.copies = make(map[uint32][]retypeIndexCopy)
+		s.builtFor = make(map[uint32]string)
+	}
+	s.copies[root.oid] = copies
+	s.builtFor[root.oid] = root.qualified()
+}
+
+// describeIndexChange names, by OID, the partitioned indexes that read the
+// columns now but had no copies built (gained) and those the copies were
+// built for that no longer read them (lost). A name on both sides is an
+// index dropped and created again under its name, said outright, since the
+// two lists alone read as if nothing changed.
+func describeIndexChange(builtFor, reading map[uint32]string) string {
+	gained := namesMissingFrom(reading, builtFor)
+	lost := namesMissingFrom(builtFor, reading)
+	var parts []string
+	if len(gained) > 0 {
+		parts = append(parts, fmt.Sprintf("gained %q", gained))
+	}
+	if len(lost) > 0 {
+		parts = append(parts, fmt.Sprintf("lost %q", lost))
+	}
+	for _, name := range gained {
+		if slices.Contains(lost, name) {
+			parts = append(parts, fmt.Sprintf("%s was dropped and created again under the same name", name))
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+// namesMissingFrom is the sorted names in from whose OIDs other lacks.
+func namesMissingFrom(from, other map[uint32]string) []string {
+	var names []string
+	for oid, name := range from {
+		if _, ok := other[oid]; !ok {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 // before locks the tree, proves the copies still cover it, records the
@@ -69,8 +119,8 @@ func (s *retypeSwap) before(ctx context.Context, tx pgx.Tx) error {
 		return err
 	}
 	if oid != s.tableOID {
-		return fmt.Errorf("%w: ST-7: %s is table %d, not the table %d the run read",
-			ErrInvariantViolation, qualifiedName(s.schema, s.table), oid, s.tableOID)
+		return fmt.Errorf("%w: ST-7: %s is no longer the table the run read; another table took its name",
+			ErrInvariantViolation, qualifiedName(s.schema, s.table))
 	}
 	trees, err := readRetypeIndexTrees(ctx, tx, s.tableOID, s.columns)
 	if err != nil {
@@ -101,28 +151,36 @@ func (s *retypeSwap) before(ctx context.Context, tx pgx.Tx) error {
 // definition.
 func (s *retypeSwap) requireCovered(ctx context.Context, q querier, trees []retypeIndexTree) error {
 	roots := make([]uint32, 0, len(trees))
+	reading := make(map[uint32]string, len(trees))
 	for _, tree := range trees {
 		roots = append(roots, tree.root().oid)
+		reading[tree.root().oid] = tree.root().qualified()
 	}
-	built := slices.Sorted(maps.Keys(s.copies))
-	if !slices.Equal(slices.Sorted(slices.Values(roots)), built) {
-		return fmt.Errorf("%w: the partitioned indexes reading %s are %v, the copies were built for %v",
-			errRetypeTreeChanged, strings.Join(s.columns, ", "), roots, built)
+	if !slices.Equal(slices.Sorted(slices.Values(roots)), slices.Sorted(maps.Keys(s.copies))) {
+		return fmt.Errorf("%w: of the partitioned indexes reading %s, %s",
+			ErrRetypeTreeChanged, strings.Join(s.columns, ", "), describeIndexChange(s.builtFor, reading))
+	}
+	// One statement reads the partitioned indexes and every copy, so the
+	// reads under the tree's lock do not grow with its leaves.
+	oids := slices.Clone(roots)
+	for _, cp := range slices.Concat(slices.Collect(maps.Values(s.copies))...) {
+		oids = append(oids, cp.index.oid)
+	}
+	read, err := relationsByOID(ctx, q, oids)
+	if err != nil {
+		return err
 	}
 	for _, tree := range trees {
 		root := tree.root()
 		if !root.valid {
-			return fmt.Errorf("%w: %s is no longer valid", errRetypeTreeChanged, root.qualified())
+			return fmt.Errorf("%w: %s is no longer valid", ErrRetypeTreeChanged, root.qualified())
 		}
 		if err := tree.requireCarriable(); err != nil {
 			return err
 		}
-		rootFacts, found, err := relationByOID(ctx, q, root.oid)
-		if err != nil {
-			return err
-		}
+		rootFacts, found := read[root.oid]
 		if !found {
-			return fmt.Errorf("%w: %s is gone", errRetypeTreeChanged, root.qualified())
+			return fmt.Errorf("%w: %s is gone", ErrRetypeTreeChanged, root.qualified())
 		}
 		rootKey, err := rootFacts.definitionKey()
 		if err != nil {
@@ -132,13 +190,13 @@ func (s *retypeSwap) requireCovered(ctx context.Context, q querier, trees []rety
 		copies := s.copies[root.oid]
 		if len(leaves) != len(copies) {
 			return fmt.Errorf("%w: %s has %d leaf partitions, and %d copies were built",
-				errRetypeTreeChanged, root.qualified(), len(leaves), len(copies))
+				ErrRetypeTreeChanged, root.qualified(), len(leaves), len(copies))
 		}
 		for _, cp := range copies {
 			if _, ok := leaves[cp.partition.oid]; !ok {
-				return fmt.Errorf("%w: partition %s is no longer under %s", errRetypeTreeChanged, cp.partition.qualified(), root.qualified())
+				return fmt.Errorf("%w: partition %s is no longer under %s", ErrRetypeTreeChanged, cp.partition.qualified(), root.qualified())
 			}
-			if err := requireCopyStands(ctx, q, cp, rootKey); err != nil {
+			if err := requireCopyStands(cp, read, rootKey); err != nil {
 				return err
 			}
 		}
@@ -147,22 +205,20 @@ func (s *retypeSwap) requireCovered(ctx context.Context, q querier, trees []rety
 }
 
 // requireCopyStands refuses a copy that is no longer a valid index of the
-// definition rootKey, on its partition, attached to nothing.
-func requireCopyStands(ctx context.Context, q querier, cp retypeIndexCopy, rootKey string) error {
-	idx, found, err := relationByOID(ctx, q, cp.index.oid)
-	if err != nil {
-		return err
-	}
+// definition rootKey, on its partition, attached to nothing, judged from
+// read, the relations read by OID under the tree's lock.
+func requireCopyStands(cp retypeIndexCopy, read map[uint32]relationFacts, rootKey string) error {
+	idx, found := read[cp.index.oid]
 	if !found || idx.name != cp.index.name {
 		return fmt.Errorf("%w: the copy %s on partition %s is gone",
-			errRetypeTreeChanged, qualifiedName(cp.index.schema, cp.index.name), cp.partition.qualified())
+			ErrRetypeTreeChanged, qualifiedName(cp.index.schema, cp.index.name), cp.partition.qualified())
 	}
 	if _, err := judgeIndexOccupant(idx, cp.partition, "i", rootKey); err != nil {
 		return err
 	}
 	if !idx.valid {
 		return fmt.Errorf("%w: the copy %s on partition %s is no longer valid",
-			errRetypeTreeChanged, qualifiedName(idx.schema, idx.name), cp.partition.qualified())
+			ErrRetypeTreeChanged, qualifiedName(idx.schema, idx.name), cp.partition.qualified())
 	}
 	return nil
 }
@@ -198,13 +254,15 @@ func (s *retypeSwap) after(ctx context.Context, tx pgx.Tx) error {
 // rebuildTree creates the partitioned index tree's root again with ON ONLY,
 // each sub-partitioned partition's index under its name, attaches each
 // leaf's copy renamed to its index's name, restores each comment, and
-// requires the root valid.
+// requires the root valid. It sends every statement in one batch, in the
+// tree's order, so each index exists before it is attached.
 func (s *retypeSwap) rebuildTree(ctx context.Context, tx pgx.Tx, tree retypeIndexTree) error {
 	root := tree.root()
 	copies := map[uint32]retypeIndexCopy{}
 	for _, cp := range s.copies[root.oid] {
 		copies[cp.partition.oid] = cp
 	}
+	var batch []swapStatement
 	byOID := map[uint32]retypeIndexNode{}
 	for _, n := range tree {
 		byOID[n.oid] = n
@@ -226,20 +284,19 @@ func (s *retypeSwap) rebuildTree(ctx context.Context, tx pgx.Tx, tree retypeInde
 		if err != nil {
 			return fmt.Errorf("make the statement that creates %s again: %w", n.qualified(), err)
 		}
-		if _, err := tx.Exec(ctx, create); err != nil {
-			return fmt.Errorf("create %s again: %w", n.qualified(), err)
-		}
+		batch = append(batch, swapStatement{sql: create, what: "create " + n.qualified() + " again"})
 		if n.oid != root.oid {
 			parent := byOID[n.parentOID]
-			if _, err := tx.Exec(ctx, "ALTER INDEX "+parent.quoted()+" ATTACH PARTITION "+n.quoted()); err != nil {
-				return fmt.Errorf("attach %s to %s: %w", n.qualified(), parent.qualified(), err)
-			}
+			batch = append(batch, swapStatement{sql: "ALTER INDEX " + parent.quoted() + " ATTACH PARTITION " + n.quoted(),
+				what: "attach " + n.qualified() + " to " + parent.qualified()})
 		}
-		if n.comment != "" {
-			if err := commentOnIndex(ctx, tx, n); err != nil {
-				return err
-			}
+		if n.quotedComment != "" {
+			batch = append(batch, swapStatement{sql: "COMMENT ON INDEX " + n.quoted() + " IS " + n.quotedComment,
+				what: "restore the comment of " + n.qualified()})
 		}
+	}
+	if err := execSwapBatch(ctx, tx, batch); err != nil {
+		return err
 	}
 	rebuilt, found, err := relationByName(ctx, tx, root.schema, root.name)
 	if err != nil {
@@ -251,16 +308,32 @@ func (s *retypeSwap) rebuildTree(ctx context.Context, tx pgx.Tx, tree retypeInde
 	return nil
 }
 
-// commentOnIndex gives the index n's name its comment, quoted by the
-// server.
-func commentOnIndex(ctx context.Context, tx pgx.Tx, n retypeIndexNode) error {
-	var sql string
-	if err := tx.QueryRow(ctx, `SELECT pg_catalog.format('COMMENT ON INDEX %I.%I IS %L', $1::pg_catalog.text, $2::pg_catalog.text, $3::pg_catalog.text)`,
-		n.schema, n.name, n.comment).Scan(&sql); err != nil {
-		return fmt.Errorf("quote the comment of %s: %w", n.qualified(), err)
+// swapStatement is one statement of a rebuildTree batch and what it does,
+// which names it in its error.
+type swapStatement struct {
+	sql, what string
+}
+
+// execSwapBatch sends the statements to the server together and reads
+// their results in order, so an error the server raises while running a
+// statement names that statement; the server runs none after it. An error
+// raised while the driver prepares the batch, before any statement runs,
+// is read with the first statement's result and named as it.
+func execSwapBatch(ctx context.Context, tx pgx.Tx, statements []swapStatement) (err error) {
+	batch := &pgx.Batch{}
+	for _, st := range statements {
+		batch.Queue(st.sql)
 	}
-	if _, err := tx.Exec(ctx, sql); err != nil {
-		return fmt.Errorf("restore the comment of %s: %w", n.qualified(), err)
+	results := tx.SendBatch(ctx, batch)
+	defer func() {
+		if closeErr := results.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("finish the swap's batch: %w", closeErr)
+		}
+	}()
+	for _, st := range statements {
+		if _, execErr := results.Exec(); execErr != nil {
+			return fmt.Errorf("%s: %w", st.what, execErr)
+		}
 	}
 	return nil
 }

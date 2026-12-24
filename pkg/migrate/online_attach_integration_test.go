@@ -108,15 +108,17 @@ func TestRunAttachesAPartitionOnline(t *testing.T) {
 			assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
 			assert.Equal(t, schema+".orders", v.Table)
 			assert.False(t, v.Forced)
+			assert.Equal(t, &verdict.AttachScans{Table: "skipped", DefaultPartition: "no-default-partition"}, v.AttachScans)
 			assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", partitionBoundOf(t, pool, schema, "orders_2027"))
 			// The parent's key and CHECK; no proof CHECK is left.
 			assert.Equal(t, 2, constraintsOn(t, pool, schema, "orders_2027"))
 
 			// The same statement again finds the table attached and changes
-			// nothing.
+			// nothing: it runs no ATTACH, so it reports no scan.
 			again, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf(attachOrders2027, schema)), opts)
 			require.NoError(t, err)
 			assert.Equal(t, verdict.OutcomeExecuted, again.Outcome)
+			assert.Nil(t, again.AttachScans)
 			assert.Equal(t, 2, constraintsOn(t, pool, schema, "orders_2027"))
 		})
 
@@ -156,6 +158,7 @@ func TestRunAttachesAPartitionOnline(t *testing.T) {
 			v, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf(attachOrders2027, schema)), opts)
 			require.NoError(t, err)
 			assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, v.Detail)
+			assert.Equal(t, &verdict.AttachScans{Table: "skipped", DefaultPartition: "skipped"}, v.AttachScans)
 			assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", partitionBoundOf(t, pool, schema, "orders_2027"))
 			assert.Equal(t, 2, constraintsOn(t, pool, schema, "orders_2027"), "the parent's key and CHECK, and no proof")
 			assert.Equal(t, 2, constraintsOn(t, pool, schema, "orders_default"), "the parent's key and CHECK, and no proof")

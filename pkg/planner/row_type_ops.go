@@ -5,8 +5,10 @@ import "github.com/block/pg-sprite/pkg/statement"
 // RowTypeOps returns the operations of ops that change the table's row
 // type, judged against the live columns in facts, in statement order: an
 // ADD COLUMN of a column the table does not have, a DROP COLUMN of one it
-// has, and an ALTER COLUMN TYPE that changes the column's type or
-// collation. An operation that changes nothing is left out: ADD COLUMN IF
+// has, an ALTER COLUMN TYPE that changes the column's type or collation,
+// and a RENAME COLUMN of a column it has to a name it lacks. A rename of a
+// missing column or onto a taken name, which the server refuses, is left
+// out. An operation that changes nothing is left out too: ADD COLUMN IF
 // NOT EXISTS of a column the table has and DROP COLUMN IF EXISTS of one it
 // lacks, which the server skips, the same operations without IF [NOT]
 // EXISTS, which the server refuses, and a retype to the type and collation
@@ -43,6 +45,11 @@ func RowTypeOps(ops []statement.Op, facts Facts) []statement.Op {
 			if !added[op.Column] && keepsLiveType(op, facts) {
 				continue
 			}
+		case statement.OpRenameColumn:
+			if !present[op.Column] || present[op.Name] {
+				continue
+			}
+			present[op.Column], present[op.Name] = false, true
 		default:
 			continue
 		}

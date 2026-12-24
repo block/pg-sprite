@@ -228,14 +228,15 @@ func runOnlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statem
 	logger.Debug("online create of a partition committed", "table", qualified(attach), "partition", rep.Table,
 		"attached", rep.Attached, "steps", len(rep.Steps), "elapsed", elapsed)
 	return verdict.Verdict{
-		Outcome: verdict.OutcomeExecuted,
-		Table:   qualified(attach),
-		Detail:  onlineCreatePartitionDetail(rep),
+		Outcome:     verdict.OutcomeExecuted,
+		Table:       qualified(attach),
+		Detail:      onlineCreatePartitionDetail(rep),
+		AttachScans: attachScans(rep),
 	}, nil
 }
 
 // AdmitCreatePartitionCatalog is the dry run's reading of the online
-// create's refusals that depend only on the parent, for the request
+// create's refusals before it creates the table, for the request
 // [AdmitCreatePartition] admitted, whose ATTACH is attach, read from the
 // live catalog without the run's lock (executor.AdmitCreatePartitionParent):
 // a DEFAULT partition whose write window opts do not accept ends in the
@@ -290,8 +291,8 @@ func onlineCreatePartitionDetail(rep executor.AttachPartitionReport) string {
 		return fmt.Sprintf("%s was already a partition %s; pg-sprite dropped any proof CHECK an earlier run left and changed nothing else", partition, rep.Bound)
 	}
 	return fmt.Sprintf("pg-sprite created %s with the parent's columns without locking the parent against reads or writes, gave it what the "+
-		"partitioned parent requires while writes continued (indexes built concurrently and validated foreign keys: %d steps), then attached it %s "+
-		"in one brief transaction that scanned and built nothing", partition, len(rep.Steps), rep.Bound)
+		"partitioned parent requires while writes continued (indexes built concurrently and validated foreign keys: %d steps), then attached it %s %s",
+		partition, len(rep.Steps), rep.Bound, attachTransactionDetail(rep))
 }
 
 // rejectCreatePartitionAcks refuses every acknowledgement given for the

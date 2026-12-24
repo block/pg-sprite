@@ -55,6 +55,24 @@ const (
 	// CopySwapCausePartitioned means the table is a partitioned parent, a
 	// partition, or part of an inheritance tree.
 	CopySwapCausePartitioned CopySwapRefusalCause = "copy-and-swap-partitioned"
+	// CopySwapCausePartitionTarget means the table is a partition, at any
+	// depth. Its parent's partition key and the rows routed to it bind its
+	// shape, so a partition tree is rebuilt from its root, which the
+	// refusal names, and never from one of its partitions.
+	CopySwapCausePartitionTarget CopySwapRefusalCause = "copy-and-swap-partition-target"
+	// CopySwapCausePartitionForeign means a partition in the table's tree,
+	// read from its root, is a foreign table: its rows live on another server, so the copy cannot
+	// write them into a shadow and the swap cannot rename it locally.
+	CopySwapCausePartitionForeign CopySwapRefusalCause = "copy-and-swap-partition-foreign"
+	// CopySwapCausePartitionSchema means a partition in the table's tree,
+	// read from its root, is in another schema than the root's, while the
+	// shadow tree is built in the root's schema alone.
+	CopySwapCausePartitionSchema CopySwapRefusalCause = "copy-and-swap-partition-schema"
+	// CopySwapCausePartitionOwner means a partition under the table is
+	// owned by another role than the table. The copy reads each partition
+	// as the table's owner, and the shadow tree the swap puts in its place
+	// is owned by that one role.
+	CopySwapCausePartitionOwner CopySwapRefusalCause = "copy-and-swap-partition-owner"
 	// CopySwapCauseUnlogged means the table is UNLOGGED, while the shadow
 	// created by LIKE would be permanent.
 	CopySwapCauseUnlogged CopySwapRefusalCause = "copy-and-swap-unlogged"
@@ -100,6 +118,10 @@ func CopySwapRefusalCauses() []CopySwapRefusalCause {
 		CopySwapCauseForeignKeys,
 		CopySwapCauseTriggers,
 		CopySwapCausePartitioned,
+		CopySwapCausePartitionTarget,
+		CopySwapCausePartitionForeign,
+		CopySwapCausePartitionSchema,
+		CopySwapCausePartitionOwner,
 		CopySwapCauseUnlogged,
 		CopySwapCauseForceRLS,
 		CopySwapCauseDependentViews,
@@ -119,25 +141,33 @@ func CopySwapRefusalCauses() []CopySwapRefusalCause {
 // volume cause — a server setting, a foreign slot, exhausted slot or sender
 // headroom, a short or unmeasured volume — are environmental: the same table
 // is admitted once state outside the engine changes, and no engine release
-// is waited on. Every other shape cause is a capability boundary: a wider key
+// is waited on. So is a partition another role owns: the operator gives it to
+// the table's owner. Every other shape cause is a capability boundary: a wider key
 // family, an index replica identity other decoders may rely on, an OID-bound
 // dependent re-pointed at cutover, a persistence or row-security path the
-// engine has not built. The class is a triage decision; the cause's row in the document
-// decides what the consumer does next. The zero cause, and an unknown one,
-// have no class.
+// engine has not built. A partition named as the target and a tree with a
+// foreign partition are by design: a tree is rebuilt from its root, and a
+// foreign partition's rows are another server's. The class is a triage
+// decision; the cause's row in the document decides what the consumer does
+// next. The zero cause, and an unknown one, have no class.
 func (c CopySwapRefusalCause) Class() refusal.Class {
 	switch c {
 	case CopySwapCauseReplicaIdentity,
+		CopySwapCausePartitionOwner,
 		CopySwapCauseLogicalDecodingUnavailable,
 		CopySwapCauseSlotCollision,
 		CopySwapCauseSlotHeadroom,
 		CopySwapCauseDiskHeadroom:
 		return refusal.ClassEnvironmental
+	case CopySwapCausePartitionTarget,
+		CopySwapCausePartitionForeign:
+		return refusal.ClassByDesign
 	case CopySwapCausePKUnsupported,
 		CopySwapCauseReplicaIdentityIndex,
 		CopySwapCauseForeignKeys,
 		CopySwapCauseTriggers,
 		CopySwapCausePartitioned,
+		CopySwapCausePartitionSchema,
 		CopySwapCauseUnlogged,
 		CopySwapCauseForceRLS,
 		CopySwapCauseDependentViews,
@@ -188,7 +218,12 @@ type UnsupportedCopySwapShapeError struct {
 // copySwapShapeError returns the refusal for facts outside v1 scope, or nil
 // when the shape is supported.
 func copySwapShapeError(f copySwapShapeFacts) error {
-	causes := refuseCopySwapShape(f)
+	return shapeErrorFrom(f, refuseCopySwapShape(f))
+}
+
+// shapeErrorFrom is the refusal for causes decided from f, primary first,
+// or nil when there are none.
+func shapeErrorFrom(f copySwapShapeFacts, causes []CopySwapShapeCause) error {
 	if len(causes) == 0 {
 		return nil
 	}
@@ -226,16 +261,46 @@ var ErrCopySwapProofMismatch = errors.New("privilege proof was not verified at t
 // copy-and-swap route decides on, gathered in a single round trip so the
 // checks cannot disagree about when they looked.
 type copySwapShapeFacts struct {
-	database        string
-	schema          string
-	oid             uint32
+	database string
+	schema   string
+	// table is the table's own name, as the catalog spells it.
+	table string
+	oid   uint32
+	// namespaceOID is the table's schema, and serverVersion the
+	// server_version_num, which the publication reads need.
+	namespaceOID    uint32
+	serverVersion   int
 	relkind         string
 	relpersistence  string
 	forceRLS        bool
 	isPartition     bool
 	hasSubclass     bool
 	inheritsParents int64
-	replicaIdentity string
+	// partitionRoot names, as schema.table, the root of the partition tree
+	// a partition belongs to, and is empty for a table that is not a
+	// partition.
+	partitionRoot string
+	// foreignPartitions names, as schema.table, every foreign table among
+	// the partitions under the tree's root, at any depth, and
+	// otherSchemaPartitions every partition under it in another schema
+	// than the root's. The root is the table itself unless the table is a
+	// partition, so a partition named as the target reports the causes the
+	// root it is sent to would be refused for.
+	foreignPartitions     []string
+	otherSchemaPartitions []string
+	// partitionsIdentityNothing, partitionsIdentityIndexes,
+	// unloggedPartitions, and forceRLSPartitions are a tree root's
+	// partitions whose own settings fail the checks the root's settings get
+	// (see copySwapPartitionFacts); empty for every other table.
+	partitionsIdentityNothing []string
+	partitionsIdentityIndexes []string
+	unloggedPartitions        []string
+	forceRLSPartitions        []string
+	// otherOwnerPartitions names a tree root's partitions, at any depth,
+	// that another role than the root owns, each as "schema.partition owned
+	// by role"; empty for every other table.
+	otherOwnerPartitions []string
+	replicaIdentity      string
 	// replicaIdentityIndex names the index a replica identity of USING
 	// INDEX selects, and is empty for every other identity.
 	replicaIdentityIndex string
@@ -248,9 +313,13 @@ type copySwapShapeFacts struct {
 	// "name on schema.table".
 	foreignKeysOut []string
 	foreignKeysIn  []string
-	// triggers and rules name the table's user triggers and rewrite rules.
-	triggers []string
-	rules    []string
+	// triggers and rules name the table's user triggers and rewrite rules,
+	// and partitionTriggers and partitionRules a tree root's partitions'
+	// own, each as "name on partition schema.table".
+	triggers          []string
+	rules             []string
+	partitionTriggers []string
+	partitionRules    []string
 	// dependentViews describes each view or materialized view selecting
 	// from the table as "view schema.name" or "materialized view
 	// schema.name".
@@ -295,6 +364,12 @@ func CheckCopySwapShape(ctx context.Context, pool *pgxpool.Pool, schema, table s
 		return CopySwapShape{}, err
 	}
 	// INV: ST-6, RF-1, RF-2, RF-3
+	return mintCopySwapShape(facts, table, role, false), nil
+}
+
+// mintCopySwapShape is the proof for a table whose facts a shape check
+// has admitted, the root of a partition tree when tree is set.
+func mintCopySwapShape(facts copySwapShapeFacts, table string, role PrivilegedRole, tree bool) CopySwapShape {
 	return CopySwapShape{
 		copySwapShape: copySwapShape{
 			database:  facts.database,
@@ -304,18 +379,20 @@ func CheckCopySwapShape(ctx context.Context, pool *pgxpool.Pool, schema, table s
 			pkType:    PKType(facts.pkType),
 			ownerRole: role.Owner(),
 			oid:       facts.oid,
+			tree:      tree,
 		},
 		logicalDecoding: role.LogicalDecoding(),
-	}, nil
+	}
 }
 
 // CheckCopySwapPartitioning returns the refusal CheckCopySwapShape gives
 // schema.table when the table is a partitioned parent, a partition, or part
 // of an inheritance tree: an *UnsupportedCopySwapShapeError carrying
 // CopySwapCausePartitioned, or CopySwapCauseUnlogged or
-// CopySwapCauseForceRLS when the table is also UNLOGGED or forces row
-// security, which the shape check decides first, with every other shape
-// cause the table has listed after it. It returns nil for a table
+// CopySwapCauseForceRLS when the table or a partition of it is also
+// UNLOGGED or forces row security, which the shape check decides first,
+// with every other shape cause the table has listed after it. It returns
+// nil for a table
 // outside such a tree, supported or not, and mints no proof. It is for a
 // caller that previews the route without running it — a dry run, which
 // proves no privilege and reads no environment — so the preview gives every
@@ -359,7 +436,13 @@ func RecheckCopySwapShape(ctx context.Context, tx pgx.Tx, target CopySwapTarget)
 // without one reports zero key columns. Objects the refusal names are read
 // by name: the replica identity index, each foreign key with the table at
 // its other end, each trigger and rule, each dependent view, and each
-// subscription. Internal triggers (the ones a
+// subscription. A foreign key is named once, in either direction: the
+// clones PostgreSQL gives each partition of a partitioned referencing or
+// referenced table (conparentid set) are the key's own, not keys of their
+// own, and a key from the table itself or one of its partitions is named
+// only as one that leaves it. A tree root's
+// partitions are read in a statement of their own and folded in (see
+// gatherCopySwapPartitionFacts). Internal triggers (the ones a
 // foreign key installs) are excluded from the trigger names because the
 // foreign-key cause already accounts for them, and so is a trigger whose
 // function lives in EngineSchema: that is the engine's own, installed for a
@@ -380,8 +463,15 @@ func RecheckCopySwapShape(ctx context.Context, tx pgx.Tx, target CopySwapTarget)
 // constraints, owned sequences, triggers, policies, defaults) and less the
 // foreign keys referencing the table, the dependent views' rules, and the
 // table's inheritance children, which their own causes name, so a refusal
-// that reports every cause names each object once. A foreign key from the
-// table to itself is named once, as one that leaves it. Each is described the way pg_describe_object renders it. Every
+// that reports every cause names each object once. A partition's tree root
+// is read with pg_partition_root, and the partitions under the tree's root,
+// the table itself when it is not a partition, at every depth, by walking
+// pg_inherits through children that are partitions, so no member of an
+// inheritance tree is listed. The walk is a catalog read and takes no lock
+// on the partitions it describes, where pg_partition_tree would take
+// ACCESS SHARE on each and queue behind a sibling's ACCESS EXCLUSIVE. A
+// foreign key from the table to itself is named once, as one that leaves
+// it. Each is described the way pg_describe_object renders it. Every
 // catalog name is pg_catalog-qualified so the facts resolve to the real
 // catalog whatever search_path the session carries.
 func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table string) (copySwapShapeFacts, error) {
@@ -396,6 +486,13 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 		       c.relispartition,
 		       c.relhassubclass,
 		       (SELECT pg_catalog.count(*) FROM pg_catalog.pg_inherits i WHERE i.inhrelid OPERATOR(pg_catalog.=) c.oid),
+		       COALESCE((SELECT pg_catalog.concat(rn.nspname, '.', r.relname)
+		                   FROM pg_catalog.pg_class r
+		                   JOIN pg_catalog.pg_namespace rn ON rn.oid OPERATOR(pg_catalog.=) r.relnamespace
+		                  WHERE c.relispartition
+		                    AND r.oid OPERATOR(pg_catalog.=) pg_catalog.pg_partition_root(c.oid::pg_catalog.regclass)), ''),
+		       tp.foreign_partitions,
+		       tp.other_schema_partitions,
 		       c.relreplident::pg_catalog.text,
 		       COALESCE((SELECT ic.relname::pg_catalog.text FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class ic ON ic.oid OPERATOR(pg_catalog.=) ix.indexrelid
 		                 WHERE ix.indrelid OPERATOR(pg_catalog.=) c.oid AND ix.indisreplident), ''),
@@ -410,14 +507,18 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 		                  FROM pg_catalog.pg_constraint k
 		                  JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) k.confrelid
 		                  JOIN pg_catalog.pg_namespace rn ON rn.oid OPERATOR(pg_catalog.=) r.relnamespace
-		                 WHERE k.conrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'f') fk),
+		                 WHERE k.conrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'f'
+		                   AND k.conparentid OPERATOR(pg_catalog.=) 0) fk),
 		       (SELECT COALESCE(pg_catalog.array_agg(fk.description ORDER BY fk.description), '{}')
 		          FROM (SELECT pg_catalog.concat(k.conname, ' on ', rn.nspname, '.', r.relname) AS description
 		                  FROM pg_catalog.pg_constraint k
 		                  JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) k.conrelid
 		                  JOIN pg_catalog.pg_namespace rn ON rn.oid OPERATOR(pg_catalog.=) r.relnamespace
 		                 WHERE k.confrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'f'
-		                   AND k.conrelid OPERATOR(pg_catalog.<>) c.oid) fk),
+		                   AND k.conparentid OPERATOR(pg_catalog.=) 0
+		                   AND k.conrelid OPERATOR(pg_catalog.<>) c.oid
+		                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_partition_ancestors(k.conrelid::pg_catalog.regclass) a
+		                                    WHERE a.relid::pg_catalog.oid OPERATOR(pg_catalog.=) c.oid)) fk),
 		       (SELECT COALESCE(pg_catalog.array_agg(t.tgname::pg_catalog.text ORDER BY t.tgname), '{}')
 		          FROM pg_catalog.pg_trigger t
 		         WHERE t.tgrelid OPERATOR(pg_catalog.=) c.oid
@@ -475,16 +576,40 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 		                                      AND (v.relkind OPERATOR(pg_catalog.=) 'v' OR v.relkind OPERATOR(pg_catalog.=) 'm'))) dep)
 		FROM pg_catalog.pg_class c
 		JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+		CROSS JOIN LATERAL (SELECT r.oid, r.relnamespace
+		                      FROM pg_catalog.pg_class r
+		                     WHERE r.oid OPERATOR(pg_catalog.=) CASE WHEN c.relispartition
+		                                                             THEN pg_catalog.pg_partition_root(c.oid::pg_catalog.regclass)::pg_catalog.oid
+		                                                             ELSE c.oid END) tr
+		CROSS JOIN LATERAL (
+			WITH RECURSIVE tree(relid) AS (
+				SELECT i.inhrelid
+				  FROM pg_catalog.pg_inherits i
+				  JOIN pg_catalog.pg_class child ON child.oid OPERATOR(pg_catalog.=) i.inhrelid
+				 WHERE i.inhparent OPERATOR(pg_catalog.=) tr.oid AND child.relispartition
+				UNION ALL
+				SELECT i.inhrelid
+				  FROM tree t
+				  JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) t.relid
+				  JOIN pg_catalog.pg_class child ON child.oid OPERATOR(pg_catalog.=) i.inhrelid
+				 WHERE child.relispartition
+			)
+			SELECT COALESCE(pg_catalog.array_agg(pg_catalog.concat(pn.nspname, '.', p.relname) ORDER BY pg_catalog.concat(pn.nspname, '.', p.relname))
+			                  FILTER (WHERE p.relkind OPERATOR(pg_catalog.=) 'f'), '{}') AS foreign_partitions,
+			       COALESCE(pg_catalog.array_agg(pg_catalog.concat(pn.nspname, '.', p.relname) ORDER BY pg_catalog.concat(pn.nspname, '.', p.relname))
+			                  FILTER (WHERE p.relnamespace OPERATOR(pg_catalog.<>) tr.relnamespace), '{}') AS other_schema_partitions
+			  FROM tree t
+			  JOIN pg_catalog.pg_class p ON p.oid OPERATOR(pg_catalog.=) t.relid
+			  JOIN pg_catalog.pg_namespace pn ON pn.oid OPERATOR(pg_catalog.=) p.relnamespace) tp
 		WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(
 			CASE WHEN $1 OPERATOR(pg_catalog.=) '' THEN pg_catalog.quote_ident($2)
 			     ELSE pg_catalog.quote_ident($1) OPERATOR(pg_catalog.||) '.' OPERATOR(pg_catalog.||) pg_catalog.quote_ident($2) END)`
 	var f copySwapShapeFacts
-	var namespaceOID uint32
-	var version int
 	err := db.QueryRow(ctx, q, schema, table, EngineSchema).Scan(
-		&f.database, &f.schema, &f.oid, &f.relkind, &f.relpersistence, &f.forceRLS, &f.isPartition, &f.hasSubclass, &f.inheritsParents, &f.replicaIdentity, &f.replicaIdentityIndex,
+		&f.database, &f.schema, &f.oid, &f.relkind, &f.relpersistence, &f.forceRLS, &f.isPartition, &f.hasSubclass, &f.inheritsParents,
+		&f.partitionRoot, &f.foreignPartitions, &f.otherSchemaPartitions, &f.replicaIdentity, &f.replicaIdentityIndex,
 		&f.pkColumns, &f.pkColumn, &f.pkType, &f.pkDeferrable, &f.foreignKeysOut, &f.foreignKeysIn, &f.triggers, &f.rules, &f.dependentViews,
-		&namespaceOID, &version, &f.subscriptions, &f.dependents)
+		&f.namespaceOID, &f.serverVersion, &f.subscriptions, &f.dependents)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return copySwapShapeFacts{}, unresolvedTargetCause(ctx, db, schema, table)
 	}
@@ -495,14 +620,24 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 	if err != nil {
 		return copySwapShapeFacts{}, fmt.Errorf("gather copy-and-swap shape facts for %s: %w", qualifiedName(schema, table), err)
 	}
+	// The query resolves the table by quote_ident(table), so the caller's
+	// name is the catalog's spelling.
+	f.table = table
 	if f.relkind != "r" && f.relkind != "p" {
 		return copySwapShapeFacts{}, fmt.Errorf("%w: %s has relkind %q", ErrNotTable, qualifiedName(schema, table), f.relkind)
 	}
-	publications, err := publicationsOf(ctx, db, f.oid, namespaceOID, version)
+	publications, err := publicationsOf(ctx, db, f.oid, f.namespaceOID, f.serverVersion)
 	if err != nil {
 		return copySwapShapeFacts{}, fmt.Errorf("gather copy-and-swap shape facts for %s: %w", qualifiedName(schema, table), err)
 	}
 	f.publications = publicationsOtherThanEngine(publications, CopySwapDecodingName(f.database, f.schema, table))
+	if f.isTreeRoot() {
+		partitions, err := gatherCopySwapPartitionFacts(ctx, db, f)
+		if err != nil {
+			return copySwapShapeFacts{}, fmt.Errorf("gather copy-and-swap shape facts for %s: %w", qualifiedName(schema, table), err)
+		}
+		f.addPartitionFacts(partitions)
+	}
 	return f, nil
 }
 
