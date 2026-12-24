@@ -256,17 +256,28 @@ func onlineAttachRefusal(err error) (verdict.Refusal, bool) {
 // also refuses a parent index or key the attach cannot give the table, such
 // as an EXCLUDE constraint or a DEFERRABLE key, when the attach refused it
 // before any step gave the table anything: a capability boundary, since the
-// route does not build these yet. The index step refuses the same again for
-// a parent index added since, after earlier steps gave the table their
-// work, and that stop stays a failed verdict.
+// route does not build these yet. So is a column the parent declares NOT
+// NULL that the route cannot set NOT NULL without a scan, a nullable column
+// of a composite type, refused the same way. A column whose not-null
+// constraint is NOT VALID (PostgreSQL 18) is environmental: the statement
+// runs once an operator validates it. The index and constraint steps refuse
+// the same again for a parent index or NOT NULL added since, after earlier
+// steps gave the table their work, and that stop stays a failed verdict.
 func onlineAttachRunRefusal(err error, steps []executor.AttachPartitionStep) (verdict.Refusal, bool) {
 	if r, ok := onlineAttachRefusal(err); ok {
 		return r, true
 	}
-	if len(steps) == 0 && executor.OutcomeCode(err) == executor.CodeAttachPartitionIndexUnsupported {
-		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
+	if len(steps) > 0 {
+		return verdict.Refusal{}, false
 	}
-	return verdict.Refusal{}, false
+	switch executor.OutcomeCode(err) {
+	case executor.CodeAttachPartitionIndexUnsupported, executor.CodeAttachPartitionColumnRowType:
+		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
+	case executor.CodeAttachPartitionNotNullNotValid:
+		return verdict.Environmental(verdict.ReasonUnsupportedStatement), true
+	default:
+		return verdict.Refusal{}, false
+	}
 }
 
 // onlineAttachDetail says what a finished attach did, in one sentence.
