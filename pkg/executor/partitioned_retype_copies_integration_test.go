@@ -256,7 +256,7 @@ func TestBuildRetypeIndexCopiesRefusesIndexesItCannotCopy(t *testing.T) {
 
 		for _, index := range []string{"events_pkey", "events_id_idx", "notes_body_idx"} {
 			_, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, index, attachIndexBudget, nil)
-			require.ErrorIs(t, err, errRetypeIndexShape, index)
+			require.ErrorIs(t, err, ErrRetypeIndexShape, index)
 		}
 		for idx := range f.retypeIndexes(t, "events_2026") {
 			assert.False(t, strings.HasPrefix(idx, retypeCopyNamePrefix), "no copy was built")
@@ -277,7 +277,7 @@ func TestBuildRetypeIndexCopiesRefusesAPartitionedIndexAttachedToAnother(t *test
 			`SELECT relname FROM pg_catalog.pg_class WHERE oid = $1`, sub.oid).Scan(&subName))
 
 		_, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, subName, attachIndexBudget, nil)
-		require.ErrorIs(t, err, errRetypeIndexShape)
+		require.ErrorIs(t, err, ErrRetypeIndexShape)
 		for _, leaf := range []string{"events_2027_eu", "events_2027_rest"} {
 			for idx := range f.retypeIndexes(t, leaf) {
 				assert.False(t, strings.HasPrefix(idx, retypeCopyNamePrefix), "no copy on %s", leaf)
@@ -407,7 +407,7 @@ func TestBuildRetypeIndexCopiesRefusesAnIndexInATablespace(t *testing.T) {
 				TABLESPACE `+tablespace)
 
 		_, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, "events_code_idx", attachIndexBudget, nil)
-		require.ErrorIs(t, err, errRetypeIndexShape)
+		require.ErrorIs(t, err, ErrRetypeIndexShape)
 		for idx := range f.retypeIndexes(t, "events_2026") {
 			assert.False(t, strings.HasPrefix(idx, retypeCopyNamePrefix), "no copy was built")
 		}
@@ -437,7 +437,7 @@ func TestBuildRetypeIndexCopiesRefusesASessionDefaultTablespace(t *testing.T) {
 		}
 
 		_, err := buildRetypeIndexCopies(t.Context(), poolWithDefault(tablespace), f.schema, "events_code_day_key", attachIndexBudget, nil)
-		require.ErrorIs(t, err, errRetypeIndexShape)
+		require.ErrorIs(t, err, ErrRetypeIndexShape)
 		for idx := range f.retypeIndexes(t, "events_2026") {
 			assert.False(t, strings.HasPrefix(idx, retypeCopyNamePrefix), "no copy was built")
 		}

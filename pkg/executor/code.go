@@ -26,6 +26,10 @@ const (
 	// without a break, held a lock that reads or writes take on the table
 	// at every read of the wait outside the lock queue, so the lock
 	// was never requested (*LingeringHolderError); nothing was executed.
+	// A copy-and-swap run that stops with it is the exception: it keeps
+	// what it already did for a resume, and a stop in its old-table drop
+	// follows a committed swap, so the only retry is the same statement
+	// again, never a new plan.
 	CodeBudgetLockExceeded Code = "budget-lock-exceeded"
 	// CodeBudgetStatementExceeded: the statement ran past
 	// statement_timeout and was cancelled; the change does real work.
@@ -953,9 +957,9 @@ func sentinelCode(err error) Code {
 		return CodeAttachPartitionParentChanged
 	case attachNotReady(err):
 		return CodeAttachPartitionNotReady
-	case errors.Is(err, errRetypeIndexShape):
+	case errors.Is(err, ErrRetypeIndexShape):
 		return CodePartitionedRetypeIndexShape
-	case errors.Is(err, errRetypeTreeChanged):
+	case errors.Is(err, ErrRetypeTreeChanged):
 		return CodePartitionedRetypeTreeChanged
 	case errors.Is(err, ErrEmptySequence):
 		return CodeEmptySequence

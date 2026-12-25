@@ -24,7 +24,10 @@ const (
 	// describe a copy into the proven target's shadow (ST-6): it is nil or
 	// empty, built for another table, the source itself by name or by
 	// relation, without the OIDs the per-chunk relation check compares
-	// against, or its copy columns do not carry the primary key.
+	// against, or its copy columns do not carry the primary key, or, for a
+	// partition tree's root, it pairs the root itself rather than one of
+	// the tree's partitions, or a source leaf with a partition of the
+	// source tree itself.
 	CauseShadowMismatch RefusalCause = "copy-shadow-mismatch"
 	// CauseLockUnproven means the copier was handed no table lock session,
 	// or one whose proof is empty or names a different table (LK-1). It is
@@ -47,7 +50,11 @@ const (
 	// CauseRelationReplaced means the source or the shadow is no longer the
 	// relation its proof was minted for (ST-6): the name no longer
 	// resolves, resolves to another OID, or the key column the proof says
-	// is a primary key answered a boundary query with NULL.
+	// is a primary key answered a boundary query with NULL. For a partition
+	// tree's copy, it also means the source is no longer a leaf partition
+	// of the tree, or the shadow is not a leaf partition of another tree or
+	// is bounded otherwise than the source at some level, or the root's
+	// proven name no longer names the proven root.
 	CauseRelationReplaced RefusalCause = "copy-relation-replaced"
 	// CauseConversionDrift means the catalog entries the conversion
 	// expressions resolve among are no longer the ones the shadow build

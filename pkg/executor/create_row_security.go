@@ -398,7 +398,7 @@ func executeCreateWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, at pr
 		return RowSecurityReport{}, fmt.Errorf("%w: RS-6: row security did not converge: %w", ErrInvariantViolation, err)
 	}
 	if run.preview {
-		if err := tx.Rollback(ctx); err != nil {
+		if err := dbconn.RollbackBounded(ctx, tx); err != nil {
 			return RowSecurityReport{}, fmt.Errorf("roll back the create with row security preview for %s: %w", target, err)
 		}
 		return report, nil

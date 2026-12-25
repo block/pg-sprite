@@ -73,6 +73,10 @@ func RequireRollbackGivesWay(t *testing.T, s StoppedTransaction) {
 	case err := <-done:
 		require.FailNow(t, "the transaction ended before it reached its stop", "after %q: %v", s.StallAfter, err)
 	case <-time.After(time.Minute):
+		// The worker may be stalled short of the stop, so it is stopped and
+		// the network delivers again before it is waited for.
+		stop()
+		proxy.Resume()
 		running.Wait()
 		require.FailNow(t, "the transaction never reached its stop", "after %q", s.StallAfter)
 	}
@@ -103,12 +107,18 @@ func RequireRollbackGivesWay(t *testing.T, s StoppedTransaction) {
 	assert.Equal(t, byte('I'), next.Conn().PgConn().TxStatus())
 }
 
+// lockReadTimeout bounds holdsAccessExclusive's read, which runs inside the
+// transaction's stop and so must end for the harness to report a failure.
+const lockReadTimeout = 10 * time.Second
+
 // holdsAccessExclusive reports whether the backend pid holds ACCESS
 // EXCLUSIVE on the table named table.
 func holdsAccessExclusive(t *testing.T, direct *pgxpool.Pool, pid uint32, table string) bool {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), lockReadTimeout)
+	defer cancel()
 	var n int
-	require.NoError(t, direct.QueryRow(context.WithoutCancel(t.Context()), `
+	require.NoError(t, direct.QueryRow(ctx, `
 		SELECT count(*) FROM pg_locks
 		 WHERE pid = $1
 		   AND mode = 'AccessExclusiveLock'

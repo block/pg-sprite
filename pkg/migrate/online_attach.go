@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -92,11 +93,40 @@ func onlineAttach(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 	logger.Debug("online attach committed", "table", qualified(st), "partition", rep.Table,
 		"attached", rep.Attached, "steps", len(rep.Steps), "elapsed", elapsed)
 	return verdict.Verdict{
-		Outcome:   verdict.OutcomeExecuted,
-		Statement: st.SQL(),
-		Table:     qualified(st),
-		Detail:    onlineAttachDetail(rep),
+		Outcome:     verdict.OutcomeExecuted,
+		Statement:   st.SQL(),
+		Table:       qualified(st),
+		Detail:      onlineAttachDetail(rep),
+		AttachScans: attachScans(rep),
 	}, nil
+}
+
+// attachScans is the verdict's account of the scans of the ATTACH the run
+// ran, nil when it found the table attached and ran none.
+func attachScans(rep executor.AttachPartitionReport) *verdict.AttachScans {
+	if !rep.Attached {
+		return nil
+	}
+	return &verdict.AttachScans{Table: string(rep.TableScan), DefaultPartition: string(rep.DefaultScan)}
+}
+
+// attachTransactionDetail says what the ATTACH's brief transaction read:
+// nothing, or the tables it may have scanned because PostgreSQL did not
+// confirm it took their proof CHECK as implying the bound. A scan reported
+// not skipped is unconfirmed, not proven (executor.AttachScanNotSkipped).
+func attachTransactionDetail(rep executor.AttachPartitionReport) string {
+	var scanned []string
+	if rep.TableScan == executor.AttachScanNotSkipped {
+		scanned = append(scanned, fmt.Sprintf("%s.%s", rep.Schema, rep.Table))
+	}
+	if rep.DefaultScan == executor.AttachScanNotSkipped {
+		scanned = append(scanned, "the DEFAULT partition")
+	}
+	if len(scanned) == 0 {
+		return "in one brief transaction that scanned and built nothing"
+	}
+	return fmt.Sprintf("in one brief transaction that built nothing but may have scanned %s under ACCESS EXCLUSIVE, "+
+		"because PostgreSQL did not confirm it took the proof CHECK as implying the bound", strings.Join(scanned, " and "))
 }
 
 // attachedTablePrivilegeRefusal refuses the online attach when the connected
@@ -226,17 +256,28 @@ func onlineAttachRefusal(err error) (verdict.Refusal, bool) {
 // also refuses a parent index or key the attach cannot give the table, such
 // as an EXCLUDE constraint or a DEFERRABLE key, when the attach refused it
 // before any step gave the table anything: a capability boundary, since the
-// route does not build these yet. The index step refuses the same again for
-// a parent index added since, after earlier steps gave the table their
-// work, and that stop stays a failed verdict.
+// route does not build these yet. So is a column the parent declares NOT
+// NULL that the route cannot set NOT NULL without a scan, a nullable column
+// of a composite type, refused the same way. A column whose not-null
+// constraint is NOT VALID (PostgreSQL 18) is environmental: the statement
+// runs once an operator validates it. The index and constraint steps refuse
+// the same again for a parent index or NOT NULL added since, after earlier
+// steps gave the table their work, and that stop stays a failed verdict.
 func onlineAttachRunRefusal(err error, steps []executor.AttachPartitionStep) (verdict.Refusal, bool) {
 	if r, ok := onlineAttachRefusal(err); ok {
 		return r, true
 	}
-	if len(steps) == 0 && executor.OutcomeCode(err) == executor.CodeAttachPartitionIndexUnsupported {
-		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
+	if len(steps) > 0 {
+		return verdict.Refusal{}, false
 	}
-	return verdict.Refusal{}, false
+	switch executor.OutcomeCode(err) {
+	case executor.CodeAttachPartitionIndexUnsupported, executor.CodeAttachPartitionColumnRowType:
+		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
+	case executor.CodeAttachPartitionNotNullNotValid:
+		return verdict.Environmental(verdict.ReasonUnsupportedStatement), true
+	default:
+		return verdict.Refusal{}, false
+	}
 }
 
 // onlineAttachDetail says what a finished attach did, in one sentence.
@@ -246,8 +287,8 @@ func onlineAttachDetail(rep executor.AttachPartitionReport) string {
 		return fmt.Sprintf("%s was already a partition %s; pg-sprite dropped any proof CHECK an earlier run left and changed nothing else", partition, rep.Bound)
 	}
 	return fmt.Sprintf("pg-sprite gave %s what the partitioned parent requires while writes continued (a validated CHECK proving the bound, "+
-		"the parent's CHECKs and NOT NULLs, indexes built concurrently, and validated foreign keys: %d steps), then attached it %s in one brief "+
-		"transaction that scanned and built nothing", partition, len(rep.Steps), rep.Bound)
+		"the parent's CHECKs and NOT NULLs, indexes built concurrently, and validated foreign keys: %d steps), then attached it %s %s",
+		partition, len(rep.Steps), rep.Bound, attachTransactionDetail(rep))
 }
 
 // onlineAttachFailureVerdict is the failed verdict for an online attach

@@ -413,7 +413,9 @@ const copySwapDecodingFactsColumns = `
 
 // gatherCopySwapEnvironmentFacts snapshots the settings, the slot and WAL
 // sender occupancy, the slots carrying the target's derived name, and the
-// proven relation's total size in one query. Occupancy counts every slot
+// proven table's total size in one query: its own relation plus, for a
+// partition tree's root, which stores nothing itself, every partition
+// under it at any depth, as CheckTable sums a tree. Occupancy counts every slot
 // and every WAL sender on the cluster, whatever database owns it, because
 // the limits are cluster-wide. A slot of the derived name counts as a
 // collision unless it is a logical slot of this database — that one is the
@@ -426,7 +428,11 @@ const copySwapDecodingFactsColumns = `
 // search_path the session carries.
 func gatherCopySwapEnvironmentFacts(ctx context.Context, pool *pgxpool.Pool, shape CopySwapShape) (copySwapEnvironmentFacts, error) {
 	const q = `SELECT ` + copySwapDecodingFactsColumns + `,
-		       (SELECT pg_catalog.pg_total_relation_size(c.oid) FROM pg_catalog.pg_class c
+		       (SELECT pg_catalog.pg_total_relation_size(c.oid) OPERATOR(pg_catalog.+)
+		               (SELECT COALESCE(pg_catalog.sum(pg_catalog.pg_total_relation_size(p.relid)), 0)
+		                  FROM pg_catalog.pg_partition_tree(c.oid::pg_catalog.regclass) p
+		                 WHERE p.relid OPERATOR(pg_catalog.<>) c.oid)::bigint
+		          FROM pg_catalog.pg_class c
 		         WHERE c.oid OPERATOR(pg_catalog.=) $2 AND pg_catalog.current_database() OPERATOR(pg_catalog.=) $3)`
 	var f copySwapEnvironmentFacts
 	f.slotName = shape.DecodingName()

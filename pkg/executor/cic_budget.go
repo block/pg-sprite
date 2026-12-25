@@ -170,9 +170,21 @@ func acquireSessionWithBudgets(ctx context.Context, pool *pgxpool.Pool, lockMS, 
 	}
 
 	release := func() {
-		// Housekeeping runs even when ctx is cancelled — a cancelled build
-		// still used this session — under its own short bound: a wedged
-		// socket must not hang the executor.
+		// A session whose context ended may have been cut off mid-statement,
+		// so its state is unknown and it is not worth a reset round trip
+		// that could stall: it is closed at once, without waiting on the
+		// network, and never goes back to the pool. Closing adds no time to
+		// a stopped caller's bound; a statement the server still runs is
+		// the caller's to stop, as the recovery's drop does
+		// (settleInterruptedDrop).
+		if ctx.Err() != nil {
+			// The context has ended, so Close returns without waiting; its
+			// error only restates that the connection is gone.
+			_ = conn.Hijack().Close(ctx)
+			return
+		}
+		// Otherwise the settings are reset under their own short bound: a
+		// wedged socket must not hang the executor.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
 		defer cancel()
 		// The bounds are put back by value rather than with RESET. RESET

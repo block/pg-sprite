@@ -237,6 +237,39 @@ func TestCreateSlotRefusesATargetThatDoesNotDecodeWAL(t *testing.T) {
 	assert.False(t, f.publicationExists(t, f.target.DecodingName()))
 }
 
+// A partition tree's root proven for a run that decodes WAL is still no
+// decoding target: its publication would emit each partition's changes
+// under the partition's name, and the stream reads the root's alone. Every
+// entry point refuses it before creating, dropping, or opening anything.
+func TestDecodeRefusesAPartitionTreeTarget(t *testing.T) {
+	f := newSlotFixture(t)
+	_, err := f.pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.events (
+			id   bigint PRIMARY KEY,
+			note text
+		) PARTITION BY RANGE (id);
+		CREATE TABLE %[1]s.events_low PARTITION OF %[1]s.events
+			FOR VALUES FROM (0) TO (1000)`, f.schema))
+	require.NoError(t, err)
+	tree, err := preflight.CheckCopySwapTree(t.Context(), f.pool, f.schema, "events",
+		preflight.CopySwapEnvironment{LogicalDecoding: true, FreeDiskBytes: testutil.UnlimitedDisk})
+	require.NoError(t, err)
+	require.True(t, tree.Tree())
+	require.True(t, tree.DecodesWAL())
+
+	_, err = decode.CreateSlot(t.Context(), f.cfg, f.pool, tree)
+	require.ErrorIs(t, err, decode.ErrInvariantViolation)
+	_, err = decode.ReplaceSlot(t.Context(), f.cfg, f.pool, tree)
+	require.ErrorIs(t, err, decode.ErrInvariantViolation)
+	_, err = decode.OpenStream(t.Context(), f.cfg, f.pool, tree, 1)
+	require.ErrorIs(t, err, decode.ErrInvariantViolation)
+
+	assert.False(t, f.publicationExists(t, tree.DecodingName()), "no publication is made for the tree")
+	_, found, err := decode.InspectSlot(t.Context(), f.pool, tree.DecodingName())
+	require.NoError(t, err)
+	assert.False(t, found, "no slot is made for the tree")
+}
+
 // The slot's connection closes with the context it is given, so the slot can
 // be closed from a cleanup after the test's own context has ended.
 func TestSlotCloseIsIdempotentForTheCleanupPath(t *testing.T) {

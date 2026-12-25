@@ -136,15 +136,9 @@ type Stream struct {
 // used. The caller closes the stream on every path: until Close, its
 // heartbeat keeps the connection answered and the slot held.
 func OpenStream(ctx context.Context, cfg dbconn.Config, catalog dbconn.RowQuerier, target preflight.CopySwapTarget, from LSN) (*Stream, error) {
-	if target.Table() == "" {
-		return nil, fmt.Errorf("%w: ST-3: zero copy-and-swap target", ErrInvariantViolation)
-	}
-	if !target.DecodesWAL() {
-		return nil, fmt.Errorf("%w: ST-3: the target's environment was not verified for a run that decodes WAL", ErrInvariantViolation)
-	}
-	name := target.DecodingName()
-	if !slotNamePattern.MatchString(name) {
-		return nil, fmt.Errorf("%w: ST-3: derived name %q is not an engine slot name", ErrInvariantViolation, name)
+	name, err := decodingName(target)
+	if err != nil {
+		return nil, err
 	}
 	if from == 0 {
 		return nil, fmt.Errorf("%w: ST-4: stream from slot %s has no start position", ErrInvariantViolation, name)

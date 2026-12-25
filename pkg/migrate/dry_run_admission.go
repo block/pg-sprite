@@ -112,7 +112,10 @@ func AdmitOnlineAttachRequest(st statement.Statement, schema string, steps []str
 // the partition key of a partitioned table to attach or of a sub-partitioned
 // partition below it, a parent index or key the attach cannot give the
 // table (an EXCLUDE constraint, a DEFERRABLE key, or a key whose index is
-// not the plain unique btree index on its columns), and a DEFAULT partition
+// not the plain unique btree index on its columns), a column the parent
+// declares NOT NULL that the attach cannot set NOT NULL without a scan (a
+// nullable column of a composite type, or a NOT VALID not-null constraint),
+// and a DEFAULT partition
 // whose write window acceptWindow does not accept are refused with the
 // verdicts [Run] ends in,
 // decided from the same checks the attach makes before it gives the table
@@ -266,8 +269,9 @@ func AdmitCopySwapRoute(st statement.Statement, read StoppedRun, rs router.State
 // backend: a target that is a partitioned parent, a partition, or part of
 // an inheritance tree is refused with the verdict [Run] ends in when the
 // route's preflight refuses it — reason copy-and-swap-refused, cause
-// copy-and-swap-partitioned, or the unlogged or forced row security cause
-// the preflight decides first — read from the live catalog on pool through
+// copy-and-swap-partitioned, or the unlogged or forced row security cause,
+// of the table or a partition of it, the preflight decides first — read
+// from the live catalog on pool through
 // preflight.CheckCopySwapPartitioning. It claims nothing else the route's
 // preflight decides: the privileges, every other table's shape, and the
 // cluster and volume are read when the route runs, as is whether the run

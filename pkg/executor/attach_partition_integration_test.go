@@ -157,7 +157,8 @@ func TestAttachPartitionOnlineAttachesWithoutAScanAndDropsTheProofs(t *testing.T
 		res, err := attachPartitionOnline(t.Context(), pool, target, attachPartitionBudget, time.Second, tracker,
 			func(_ progress.Operation, sql string) { ran = append(ran, sql) })
 		require.NoError(t, err)
-		assert.Equal(t, attachPartitionResult{action: attachPartitionAttached, bound: events2027Bound}, res)
+		assert.Equal(t, attachPartitionResult{action: attachPartitionAttached, bound: events2027Bound,
+			tableScan: AttachScanSkipped, defaultScan: AttachScanSkipped}, res)
 		assert.Equal(t, []string{attachEvents2027Unqualified, target.bound.dropSQL(), target.deflt.dropSQL()}, ran)
 		requireNoScan(t, notices(), "events_2027", "events_default")
 		assert.Equal(t, events2027Bound, f.partitionBound(t, "events_2027"))

@@ -17,7 +17,8 @@ import (
 // StallingProxy forwards TCP connections to a PostgreSQL server until it is
 // stalled, after which it holds every byte in either direction: a network
 // that stops delivering without closing the connection, so a client waits
-// for a reply that never comes.
+// for a reply that never comes. It is real fault injection for a test of a
+// bound on a round trip.
 type StallingProxy struct {
 	addr    string
 	mu      sync.Mutex
@@ -129,6 +130,19 @@ func StallingPoolConfig(t *testing.T, url string) (*pgxpool.Config, *StallingPro
 	require.NoError(t, err)
 	cfg.ConnConfig.Host, cfg.ConnConfig.Port = host, uint16(portNum)
 	return cfg, proxy
+}
+
+// StallingPool is a pool of at most maxConns connections to the server at
+// url that reaches it through a stalling proxy, and the proxy. The pool
+// closes with the test.
+func StallingPool(t *testing.T, url string, maxConns int32) (*pgxpool.Pool, *StallingProxy) {
+	t.Helper()
+	cfg, proxy := StallingPoolConfig(t, url)
+	cfg.MaxConns = maxConns
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	return pool, proxy
 }
 
 // StopAfterTracer runs OnEnd once, with the connection that ran it, as soon

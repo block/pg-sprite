@@ -135,6 +135,7 @@ type row struct {
 	updatedAt         time.Time
 	shadowProof       []byte
 	statement         pgtype.Text
+	partitionProgress []byte
 }
 
 // loadSQL reads the target's row. The LSN comes back in its text form; pgx
@@ -146,7 +147,7 @@ type row struct {
 // INV: CO-9
 const loadSQL = `SELECT format_version, shadow_table, slot_name, publication_name,
 	watermark, last_applied_lsn::pg_catalog.text, source_fingerprint, target_fingerprint, phase, updated_at, shadow_proof,
-	statement
+	statement, partition_progress
 FROM ` + tableIdent + ` WHERE schema_name OPERATOR(pg_catalog.=) $1 AND table_name OPERATOR(pg_catalog.=) $2`
 
 // readRow performs one read of the target's row and returns pgx.ErrNoRows
@@ -156,7 +157,7 @@ func readRow(ctx context.Context, q dbconn.RowQuerier, schema, table string) (ro
 	err := q.QueryRow(ctx, loadSQL, schema, table).Scan(
 		&r.formatVersion, &r.shadowTable, &r.slotName, &r.publicationName,
 		&r.watermark, &r.lastAppliedLSN, &r.sourceFingerprint, &r.targetFingerprint, &r.phase, &r.updatedAt, &r.shadowProof,
-		&r.statement)
+		&r.statement, &r.partitionProgress)
 	if err != nil {
 		return row{}, err
 	}
@@ -236,6 +237,10 @@ func (r row) checkpoint() (Checkpoint, error) {
 	if r.watermark.Valid {
 		watermark = copier.NewWatermark(r.watermark.Int64)
 	}
+	progress, err := decodePartitionProgress(r.partitionProgress, watermark)
+	if err != nil {
+		return Checkpoint{}, err
+	}
 	return Checkpoint{
 		Schema:            r.schema,
 		Table:             r.table,
@@ -250,5 +255,6 @@ func (r row) checkpoint() (Checkpoint, error) {
 		UpdatedAt:         r.updatedAt,
 		ShadowProof:       r.shadowProof,
 		Statement:         r.statement.String,
+		PartitionProgress: progress,
 	}, nil
 }

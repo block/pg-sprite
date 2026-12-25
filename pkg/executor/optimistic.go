@@ -417,6 +417,12 @@ func AttemptSearchPath(schema string, extensions []string) []string {
 	return dbconn.WithExtensionSchemas([]string{schema, "public"}, extensions)
 }
 
+// txBeginner begins a transaction: *pgxpool.Pool on one of its connections,
+// *pgx.Conn on itself.
+type txBeginner interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
 // executeBoundedAttemptAs is the shared transactional attempt behind the
 // optimistic and create paths. When searchPath is set, the transaction's
 // search_path is pinned to it (see AttemptSearchPath) — the same policy
@@ -429,9 +435,10 @@ func AttemptSearchPath(schema string, extensions []string) []string {
 // error from before ends the attempt with nothing submitted; a lock it waits on past lock_timeout is a lock budget
 // failure like the statement's own. It runs after, when set, in the same
 // transaction once the statement has run and before the commit, so an
-// error from after rolls the statement back.
-func executeBoundedAttemptAs(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, b Budget, searchPath []string, role string, before, after func(context.Context, pgx.Tx) error) error {
-	tx, err := pool.Begin(ctx)
+// error from after rolls the statement back. The transaction runs on
+// session, a pool or a connection of its own.
+func executeBoundedAttemptAs(ctx context.Context, session txBeginner, st statement.Statement, b Budget, searchPath []string, role string, before, after func(context.Context, pgx.Tx) error) error {
+	tx, err := session.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin optimistic attempt: %w", err)
 	}

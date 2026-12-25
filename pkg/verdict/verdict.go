@@ -678,9 +678,9 @@ type Verdict struct {
 	FailedStepSQL string `json:"failed_step_sql,omitempty"`
 	// Attempts is how many bounded attempts ran before a lock-budget
 	// refusal, or before a copy-and-swap run stopped because its cutover
-	// spent every lock attempt (code budget-lock-exceeded, or
-	// execution-failed when the last attempt ended on the server's lock
-	// timeout or deadlock refusal), so automation can tell an exhausted
+	// spent every lock attempt (code budget-lock-exceeded, the last
+	// attempt's lock timeout included, or execution-failed when the last
+	// attempt was a deadlock victim), so automation can tell an exhausted
 	// bounded retry from a single cancelled attempt; zero for every other
 	// verdict, including one whose code outranks the spent cutover and a
 	// live copy-and-swap run that a reader or writer outlasted before it
@@ -777,6 +777,12 @@ type Verdict struct {
 	// same. ExecutedSQL is empty, and Detail says the same for a reader.
 	// False for every other verdict.
 	AlreadyDetached bool `json:"already_detached,omitempty"`
+	// AttachScans is set on an executed verdict for an online ATTACH
+	// PARTITION or an online CREATE TABLE ... PARTITION OF whose run ran the
+	// ATTACH, and says whether that ATTACH read the attached table's rows,
+	// and the parent's DEFAULT partition's, under ACCESS EXCLUSIVE. Absent
+	// when the run found the table already attached and ran no ATTACH.
+	AttachScans *AttachScans `json:"attach_scans,omitempty"`
 	// AlreadyNotNull is true on an executed verdict for a lone SET NOT NULL
 	// whose column was already NOT NULL on the table and every table below
 	// it, with no helper CHECK of an earlier run left, when the run read the
@@ -1007,6 +1013,15 @@ type Verdict struct {
 	// names the ones it cannot (a constraint index, or one of unknown kind),
 	// which leave only the locked --force run. Nil for every other verdict.
 	PartitionedIndexes []preflight.PartitionedIndex `json:"partitioned_indexes,omitempty"`
+	// RetypeIndexCopies is set on a failed verdict of the online partitioned
+	// retype, and on its partitioned-index-rebuild refusal, when index
+	// copies stand on the partitions: each copy, schema-qualified with every
+	// identifier quoted, as DROP INDEX CONCURRENTLY takes it, in tree order.
+	// A rerun of the same statement reuses them; with no run on the table in
+	// progress, DROP INDEX CONCURRENTLY removes each. Detail names the same
+	// copies. Nil for every other verdict, including a failed retype whose
+	// swap COMMIT has an unknown outcome.
+	RetypeIndexCopies []string `json:"retype_index_copies,omitempty"`
 }
 
 // RefusalCause is one of several causes behind a refusal: its typed cause,
@@ -1070,6 +1085,20 @@ type Verification struct {
 	// held still; the swap compared each and found it equal, or it would
 	// have refused. The count only: the keys themselves are row data.
 	Carried int `json:"carried"`
+}
+
+// AttachScans is whether an online attach's ATTACH skipped its scans, in
+// executor.AttachScan's tokens. Both fields are always present.
+type AttachScans struct {
+	// Table is "skipped" when the ATTACH read none of the attached table's
+	// rows, and "not-skipped" when PostgreSQL did not report taking the
+	// table's proof CHECK as implying the bound, so it may have read its
+	// rows to check them.
+	Table string `json:"table"`
+	// DefaultPartition is the same for the parent's DEFAULT partition, or
+	// "no-default-partition" when there was none to check: the parent has
+	// none, or the attached table is that partition.
+	DefaultPartition string `json:"default_partition"`
 }
 
 // SlotLag is the reading of a live copy-and-swap run's replication slot

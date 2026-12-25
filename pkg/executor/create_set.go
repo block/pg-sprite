@@ -919,7 +919,7 @@ func runCreateSet(ctx context.Context, pool *pgxpool.Pool, cr preflight.Creation
 		}
 	}
 	if preview {
-		if err := tx.Rollback(ctx); err != nil {
+		if err := dbconn.RollbackBounded(ctx, tx); err != nil {
 			return nil, fmt.Errorf("roll back the create set preview: %w", err)
 		}
 		return ran, nil
