@@ -18,7 +18,8 @@ import (
 // idle_in_transaction_session_timeout.
 //
 // INV: LK-2 — it is the one bound on an executor transaction's rollback
-// after a stop; every transaction the executor opens closes through it.
+// after a stop; every rollback of a transaction the executor opens, the
+// deferred closer's and a preview's, goes through it.
 func rollbackBounded(ctx context.Context, tx pgx.Tx) error {
 	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
 	defer cancel()

@@ -1110,8 +1110,8 @@ disconnects after it still leaves the commit waiting (`pkg/executor/sync_standby
 `TestExecuteNativeRefusesWhenTheRoleCannotSeeTheStandby`,
 `TestExecuteNativeRunsWithSynchronousStandbyConnected`,
 `TestCutoverRefusesWhileSynchronousStandbyMissing`).
-A transaction the executor opens and then abandons, on a stop or a refusal, rolls back through
-`rollbackBounded`, the one bound on an executor transaction's rollback after a stop: on a context
+A transaction the executor opens and then abandons, on a stop or a refusal, or ends as a preview,
+rolls back through `rollbackBounded`, the one bound on an executor transaction's rollback after a stop: on a context
 detached from the stop, so the rollback still reaches the server, and capped at
 `sessionCleanupTimeout` (5 s), so a network that stops delivering cannot hold the caller, or the
 step's lock on a live session, past the stop. A rollback the cap ends closes its connection, and the
@@ -1124,7 +1124,8 @@ server that never hears the session close keeps its locks until it does
 `TestDropTableStoppedUnderItsLockRollsBackWithinTheCap`,
 `TestRefreshTableStatisticsStoppedRollsBackWithinTheCap`,
 `TestOptimisticAttemptStoppedRollsBackWithinTheCap`,
-`TestRollbackBoundedGivesWayWhenTheRoundTripStalls`).
+`TestRollbackBoundedGivesWayWhenTheRoundTripStalls`,
+`TestExecutorRollsBackOnlyThroughRollbackBounded`).
 *Source:* [design-principles](design-principles.md#correctness-and-safety), [mysql-vs-postgresql](mysql-vs-postgresql.md#why-ddl-is-dangerous-the-lock-queue);
 CIC exception from the validation review.
 

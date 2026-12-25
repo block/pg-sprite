@@ -226,7 +226,7 @@ func executeRowSecurity(ctx context.Context, pool *pgxpool.Pool, schema string, 
 		return RowSecurityReport{}, fmt.Errorf("review row security on %s: %w", target, ErrRowSecurityPlanChanged)
 	}
 	if mode == rowSecurityPreview {
-		if err := tx.Rollback(ctx); err != nil {
+		if err := rollbackBounded(ctx, tx); err != nil {
 			return RowSecurityReport{}, fmt.Errorf("rollback row security preview for %s: %w", target, err)
 		}
 		return report, nil
