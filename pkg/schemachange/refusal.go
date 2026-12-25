@@ -103,8 +103,9 @@ const (
 	// under the shadow parent would not reproduce (ST-5): an index or CHECK
 	// constraint defined on the partition alone, a column default or NOT NULL
 	// its parent does not have, storage parameters, another tablespace than
-	// its parent's, explicit grants, or row-level security. The swap would
-	// put a partition without it in its place.
+	// its parent's, explicit grants on the partition or any of its columns,
+	// or row-level security. The swap would put a partition without it in
+	// its place.
 	CauseShadowPartitionLocal RefusalCause = "shadow-partition-local"
 	// CausePartitionTreeDrift means the partition tree being copied is no
 	// longer the tree its shadow tree was built to mirror (ST-6): a partition
@@ -163,9 +164,11 @@ const (
 	// CauseFidelityDrift means the source's or the shadow's metadata — owner,
 	// grants, policies, comment, replica identity, statistics targets,
 	// unvalidated checks, or identity columns and their sequences —
-	// no longer matches the snapshot the build recorded (ST-5). From
-	// Runner.Run the error also carries a *StandingRunError (errors.As)
-	// naming what the stopped run leaves.
+	// no longer matches the snapshot the build recorded, or a tree's
+	// partition no longer matches its shadow partition on its replica
+	// identity, comment, or grants (ST-5). From Runner.Run the error also
+	// carries a *StandingRunError (errors.As) naming what the stopped run
+	// leaves.
 	CauseFidelityDrift RefusalCause = "cutover-fidelity-drift"
 	// CauseIndexInvalid means a shadow index has pg_index.indisvalid false
 	// (ST-5): swapping it in would put an index the planner never uses

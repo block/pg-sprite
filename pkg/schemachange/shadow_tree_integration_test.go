@@ -138,6 +138,49 @@ func TestBuildShadowTreeMirrorsTheSourceTree(t *testing.T) {
 	assert.Equal(t, 5, withColumn, "the shadow root and its four partitions")
 }
 
+// CREATE TABLE ... PARTITION OF gives a shadow partition DEFAULT replica
+// identity, no comment, and the grants the owner's default privileges name,
+// so the build gives each shadow partition, at every depth, its source
+// partition's: orders_low's FULL replica identity, which a decoder reads
+// its old rows by, and orders_mid_eu's comment. The default privileges,
+// set after the source tree was created, would grant a reader SELECT on
+// every shadow partition; the build resets each to its source partition's
+// grants, which give the reader nothing.
+func TestBuildShadowTreeMirrorsEachPartitionsReplicaIdentityCommentAndGrants(t *testing.T) {
+	f := newShadowTreeFixture(t)
+	f.exec(t, ordersTree)
+	f.exec(t, `ALTER TABLE %s.orders_low REPLICA IDENTITY FULL`)
+	f.exec(t, `COMMENT ON TABLE %s.orders_mid_eu IS 'orders shipped to the EU'`)
+	reader := f.schema + "_reader"
+	_, err := f.pool.Exec(t.Context(), `CREATE ROLE `+reader)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := f.pool.Exec(context.WithoutCancel(t.Context()), "DROP OWNED BY "+reader+"; DROP ROLE "+reader)
+		assert.NoError(t, err)
+	})
+	f.exec(t, `ALTER DEFAULT PRIVILEGES IN SCHEMA %[1]s GRANT SELECT ON TABLES TO %[1]s_reader`)
+	tx := f.begin(t)
+
+	tree, err := buildShadowTree(t.Context(), tx, f.schema, "orders", "postgres")
+	require.NoError(t, err)
+
+	got := map[string]string{}
+	for _, p := range tree.partitions {
+		var identity, comment string
+		var readable bool
+		require.NoError(t, tx.QueryRow(t.Context(), `
+			SELECT relreplident::text, COALESCE(obj_description(oid, 'pg_class'), ''), has_table_privilege($2, oid, 'SELECT')
+			  FROM pg_class WHERE oid = $1`, p.shadowOID, reader).Scan(&identity, &comment, &readable))
+		got[p.source] = fmt.Sprintf("identity %s, comment %q, reader may select: %t", identity, comment, readable)
+	}
+	assert.Equal(t, map[string]string{
+		"orders_low":    `identity f, comment "", reader may select: false`,
+		"orders_mid":    `identity d, comment "", reader may select: false`,
+		"orders_mid_eu": `identity d, comment "orders shipped to the EU", reader may select: false`,
+		"orders_rest":   `identity d, comment "", reader may select: false`,
+	}, got)
+}
+
 // A partition carrying something of its own that its shadow partition would
 // not get from the shadow parent is refused before anything is created,
 // naming every partition and what it carries, so the swap never puts a
@@ -149,6 +192,7 @@ func TestBuildShadowTreeRefusesWhatAPartitionCarriesOfItsOwn(t *testing.T) {
 	f.exec(t, `ALTER TABLE %s.orders_low ADD CONSTRAINT orders_low_positive CHECK (id >= 0)`)
 	f.exec(t, `ALTER TABLE %s.orders_mid_eu ALTER COLUMN note SET DEFAULT 'eu'`)
 	f.exec(t, `ALTER TABLE %s.orders_rest SET (fillfactor = 70)`)
+	f.exec(t, `GRANT SELECT (region) ON %s.orders_low TO PUBLIC`)
 	tx := f.begin(t)
 
 	_, err := buildShadowTree(t.Context(), tx, f.schema, "orders", "postgres")
@@ -156,7 +200,7 @@ func TestBuildShadowTreeRefusesWhatAPartitionCarriesOfItsOwn(t *testing.T) {
 	require.True(t, ok, "a refusal: %v", err)
 	assert.Equal(t, CauseShadowPartitionLocal, refusal.Cause)
 	s := f.schema
-	assert.Equal(t, "partition "+s+".orders_low has CHECK constraint orders_low_positive, index orders_low_region; "+
+	assert.Equal(t, "partition "+s+".orders_low has CHECK constraint orders_low_positive, grants on column region, index orders_low_region; "+
 		"partition "+s+".orders_mid_eu has default on column note; "+
 		"partition "+s+".orders_rest has storage parameters; "+
 		"a shadow partition has only what its parent gives it", refusal.Detail)

@@ -63,8 +63,9 @@ type treePartition struct {
 // shadow parent, so a source partition that carries anything more of its
 // own is refused, CauseShadowPartitionLocal, before anything is created.
 // Every relation it creates must be owned by owner, the role the caller has
-// set; it then reads the shadow tree back and proves it pairs with the
-// source tree partition for partition.
+// set; it then reads the shadow tree back, proves it pairs with the source
+// tree partition for partition, and gives each shadow partition its source
+// partition's replica identity, comment, and grants (partitionFidelity).
 //
 // The key and the bounds are read, and the statements run, with the catalog
 // alone on the search_path, so a function, operator class, collation, or
@@ -109,7 +110,14 @@ func buildShadowTree(ctx context.Context, tx pgx.Tx, schema, root, owner string)
 			return shadowTree{}, fmt.Errorf("create shadow partition %s.%s for %s.%s: %w", schema, ShadowName(schema, p.name), schema, p.name, err)
 		}
 	}
-	return proveShadowTree(ctx, tx, schema, root, rootOID, owner, source)
+	tree, err := proveShadowTree(ctx, tx, schema, root, rootOID, owner, source)
+	if err != nil {
+		return shadowTree{}, err
+	}
+	if err := mirrorPartitionFidelity(ctx, tx, tree); err != nil {
+		return shadowTree{}, err
+	}
+	return tree, nil
 }
 
 // createShadowPartition is the statement that creates p's shadow partition
@@ -195,9 +203,43 @@ func listTreePartitions(ctx context.Context, tx pgx.Tx, schema string, rootOID u
 // created under the shadow parent, would not have. The detail names every
 // partition and what it carries.
 func refusePartitionLocal(ctx context.Context, tx pgx.Tx, schema string, rootOID uint32) error {
-	// INV: CO-9 — every catalog name is qualified, so a planted overload in a
-	// searched schema cannot answer this read.
-	rows, err := tx.Query(ctx, `
+	rows, err := tx.Query(ctx, partitionLocalQuery, rootOID)
+	if err != nil {
+		return fmt.Errorf("read what the partitions of %s carry of their own: %w", schema, err)
+	}
+	defer rows.Close()
+	var order []string
+	carried := map[string][]string{}
+	for rows.Next() {
+		var partition, what string
+		if err := rows.Scan(&partition, &what); err != nil {
+			return fmt.Errorf("read what the partitions of %s carry of their own: %w", schema, err)
+		}
+		if _, seen := carried[partition]; !seen {
+			order = append(order, partition)
+		}
+		carried[partition] = append(carried[partition], what)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read what the partitions of %s carry of their own: %w", schema, err)
+	}
+	if len(order) == 0 {
+		return nil
+	}
+	parts := make([]string, len(order))
+	for i, partition := range order {
+		parts[i] = fmt.Sprintf("partition %s.%s has %s", schema, partition, strings.Join(carried[partition], ", "))
+	}
+	return refuse(CauseShadowPartitionLocal, nil, "%s; a shadow partition has only what its parent gives it", strings.Join(parts, "; "))
+}
+
+// partitionLocalQuery lists, for every partition under the root $1 at
+// every depth, each thing it carries of its own, one row per thing, by
+// partition and then by what it is.
+//
+// INV: CO-9 — every catalog name is qualified, so a planted overload in a
+// searched schema cannot answer this read.
+const partitionLocalQuery = `
 		WITH parts AS (
 			SELECT p.oid, p.relname, t.parentrelid AS parent, p.reloptions, p.reltablespace, p.relacl, p.relrowsecurity
 			  FROM pg_catalog.pg_partition_tree($1::pg_catalog.oid::pg_catalog.regclass) t
@@ -241,39 +283,16 @@ func refusePartitionLocal(ctx context.Context, tx pgx.Tx, schema string, rootOID
 			UNION ALL
 			SELECT 'explicit grants' WHERE parts.relacl IS NOT NULL
 			UNION ALL
+			SELECT pg_catalog.concat('grants on column ', a.attname)
+			  FROM pg_catalog.pg_attribute a
+			 WHERE a.attrelid OPERATOR(pg_catalog.=) parts.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped
+			   AND a.attacl IS NOT NULL
+			UNION ALL
 			SELECT 'row-level security'
 			 WHERE parts.relrowsecurity
 			    OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid OPERATOR(pg_catalog.=) parts.oid)
 		  ) local ON true
-		 ORDER BY parts.relname, local.what`, rootOID)
-	if err != nil {
-		return fmt.Errorf("read what the partitions of %s carry of their own: %w", schema, err)
-	}
-	defer rows.Close()
-	var order []string
-	carried := map[string][]string{}
-	for rows.Next() {
-		var partition, what string
-		if err := rows.Scan(&partition, &what); err != nil {
-			return fmt.Errorf("read what the partitions of %s carry of their own: %w", schema, err)
-		}
-		if _, seen := carried[partition]; !seen {
-			order = append(order, partition)
-		}
-		carried[partition] = append(carried[partition], what)
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("read what the partitions of %s carry of their own: %w", schema, err)
-	}
-	if len(order) == 0 {
-		return nil
-	}
-	parts := make([]string, len(order))
-	for i, partition := range order {
-		parts[i] = fmt.Sprintf("partition %s.%s has %s", schema, partition, strings.Join(carried[partition], ", "))
-	}
-	return refuse(CauseShadowPartitionLocal, nil, "%s; a shadow partition has only what its parent gives it", strings.Join(parts, "; "))
-}
+		 ORDER BY parts.relname, local.what`
 
 // proveShadowTree reads the shadow tree back and returns its proof once it
 // pairs with the source tree: the same number of partitions, and for each
