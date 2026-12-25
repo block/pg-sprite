@@ -20,9 +20,10 @@ import (
 // all of them together to leaving no more keys for the swap than one pass
 // may. In the same read-only transaction it runs the roots' ST-5
 // checklist, refuses a tree whose partitions changed since the build
-// (partition-tree-drift), and plans the renames of every partition and its
-// indexes across the swap, refusing a name one of them must take that
-// something else holds. A plain table's proof is
+// (partition-tree-drift) or a partition its shadow partition no longer
+// mirrors (cutover-fidelity-drift), and plans the renames of every
+// partition and its indexes across the swap, refusing a name one of them
+// must take that something else holds. A plain table's proof is
 // preflight.ErrNotPartitionTree: GateCutover gates it.
 //
 // The caller holds the per-table lock on the root (LK-1).
@@ -61,6 +62,9 @@ func gateTreeCutoverTx(ctx context.Context, tx pgx.Tx, built BuiltShadow, leaves
 	}
 	// INV: ST-6
 	if err := checkTreeDrift(ctx, tx, built.tree); err != nil {
+		return CutoverReady{}, err
+	}
+	if err := confirmPartitionFidelity(ctx, tx, built.tree); err != nil {
 		return CutoverReady{}, err
 	}
 	renames, err := planTreeRenames(ctx, tx, built.tree, ready.indexes)
