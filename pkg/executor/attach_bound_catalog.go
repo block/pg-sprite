@@ -23,10 +23,9 @@ import (
 // its operator class's comparison operators, and the collation it compares
 // under when the key names one. A key column with a nondeterministic
 // collation, or a composite type or a domain over one, and a key
-// expression with an explicit COLLATE or operator class, or whose operator
-// class takes a pseudo-type, are refused. A parent that is itself a
-// partition carries its own partition constraint, which the table's proof
-// must imply too (readParentConstraint).
+// expression whose operator class takes a pseudo-type, are refused. A
+// parent that is itself a partition carries its own partition constraint,
+// which the table's proof must imply too (readParentConstraint).
 func readAttachKey(ctx context.Context, q querier, parentOID uint32) (attachKey, error) {
 	var partstrat, keydef, parentLiteral, parentBound string
 	var grandparentOID uint32
@@ -225,13 +224,6 @@ func readAttachKeyColumns(ctx context.Context, q querier, parentOID uint32, stra
 
 // attachKeyColumnFrom pairs a catalog key column with its printed element.
 func attachKeyColumnFrom(row attachKeyColumnRow, elem statement.PartitionKeyElem) (attachKeyColumn, error) {
-	// The printed key carries an expression's text only when it names no
-	// COLLATE or operator class, so the proof has no expression to compare.
-	if row.attnum == 0 && (elem.Collated || elem.OpClass) {
-		return attachKeyColumn{}, fmt.Errorf("%w: the key expression has an explicit COLLATE or a non-default operator class; "+
-			"a plain column key with the same clause is proven, and --force runs the blocking ATTACH instead",
-			errAttachBoundUnprovable)
-	}
 	// The server decides the range's equal prefix under the key's
 	// collation, which may call values equal that this derivation's
 	// comparison does not.
@@ -262,7 +254,11 @@ func attachKeyColumnFrom(row attachKeyColumnRow, elem statement.PartitionKeyElem
 				errAttachBoundUnprovable, elem.Expression)
 		}
 		col.expr = "(" + elem.Expression + ")"
-		col.compared = col.expr
+		compared, err := keyCompared(row, elem, col.expr)
+		if err != nil {
+			return attachKeyColumn{}, err
+		}
+		col.compared = compared
 	default:
 		return attachKeyColumn{}, fmt.Errorf("%w: the catalog records attnum %d (%q) and the printed key %+v",
 			ErrInvariantViolation, row.attnum, row.name, elem)
@@ -270,19 +266,19 @@ func attachKeyColumnFrom(row attachKeyColumnRow, elem statement.PartitionKeyElem
 	return col, nil
 }
 
-// keyCompared is the key column expr as the comparisons write it. The
-// server prints COLLATE only when the key's collation is not the column's,
-// and then relabels the column to its operator class's input type, with no
-// length modifier, under the key's collation; the comparisons write that
-// relabel as a cast under the COLLATE. A column the printed key names no
-// collation for compares as itself.
+// keyCompared is the key column or expression expr as the comparisons write
+// it. The server prints COLLATE only when the key's collation is not the
+// column's or the expression's own, and then relabels the key to its
+// operator class's input type, with no length modifier, under the key's
+// collation; the comparisons write that relabel as a cast under the
+// COLLATE. A key the printed key names no collation for compares as itself.
 func keyCompared(row attachKeyColumnRow, elem statement.PartitionKeyElem, expr string) (string, error) {
 	if !elem.Collated {
 		return expr, nil
 	}
 	if row.collation == "" {
-		return "", fmt.Errorf("%w: the printed key names a COLLATE and the catalog records no collation for column %q",
-			ErrInvariantViolation, row.name)
+		return "", fmt.Errorf("%w: the printed key names a COLLATE and the catalog records no collation for the key %s",
+			ErrInvariantViolation, expr)
 	}
 	return "CAST(" + expr + " AS " + row.opcintypeSQL + ") COLLATE " + pgx.Identifier{row.collationSchema, row.collation}.Sanitize(), nil
 }

@@ -219,7 +219,8 @@ func ReplaceSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, tar
 }
 
 // decodingName is the target's derived slot and publication name, refused
-// before anything is created or dropped for a target that cannot have one.
+// before anything is created, dropped, or opened for a target that cannot
+// have one.
 func decodingName(target preflight.CopySwapTarget) (string, error) {
 	if target.Table() == "" {
 		return "", fmt.Errorf("%w: ST-3: zero copy-and-swap target", ErrInvariantViolation)

@@ -95,9 +95,10 @@ type AttachPartitionOptions struct {
 	AcceptDefaultWriteWindow bool
 
 	// afterParentChecked runs, in the online create of a partition, after
-	// the refusals that depend only on the parent and before the
+	// the refusals it makes before the create and before the
 	// transaction that creates the table; nil runs nothing. Only tests set
-	// it, to change the parent between the two.
+	// it, to change the parent or the relation under the name between the
+	// two.
 	afterParentChecked func()
 }
 
@@ -171,6 +172,18 @@ type AttachPartitionReport struct {
 	// Attached is true when this run attached the table, and false when it
 	// found it already attached.
 	Attached bool `json:"attached"`
+	// TableScan says whether the ATTACH this run ran read the table's rows
+	// under ACCESS EXCLUSIVE: AttachScanSkipped when it did not, and
+	// AttachScanNotSkipped when the server did not confirm it took the
+	// table's proof CHECK as implying the bound, so it may have checked the
+	// rows, or its partitions' rows. The attach goes on either way. Set only
+	// when Attached.
+	TableScan AttachScan `json:"table_scan,omitempty"`
+	// DefaultScan says the same of the parent's DEFAULT partition and its
+	// proof, or is AttachScanNoDefaultPartition when there is no DEFAULT
+	// partition to check: the parent has none, or the table is attached as
+	// that partition. Set only when Attached.
+	DefaultScan AttachScan `json:"default_scan,omitempty"`
 	// Steps lists what the run gave the table and the DEFAULT partition, in
 	// order, including what it found already in place, and each proof it
 	// dropped outside the ATTACH's own transaction: a proof an earlier run
@@ -217,7 +230,10 @@ type AttachPartitionReport struct {
 //  6. gives the DEFAULT partition, when there is one, a validated CHECK that
 //     excludes the bound;
 //  7. runs the reviewed ATTACH, which scans and builds nothing, and drops
-//     both proof CHECKs in its transaction.
+//     both proof CHECKs in its transaction; were the server not to take a
+//     proof as implying the bound, the ATTACH scans that table within its
+//     budget and still attaches, and TableScan and DefaultScan report the
+//     scan.
 //
 // Every step reads the catalog and decides, so a failure keeps what earlier
 // steps finished on the table, and rerunning the same statement resumes; a
@@ -228,6 +244,22 @@ type AttachPartitionReport struct {
 // the writes inside the new bound again, and reports the drop in Steps.
 // When that drop fails, the error names the CHECK and the statement that
 // drops it.
+//
+// A table that is itself partitioned gets a parent's unique index from the
+// partitioned index build, whose ON ONLY index on the table, invalid while
+// the build runs, is still cloned valid and unique onto every partition
+// created under the table. The attach therefore cleans up after that build
+// as BuildPartitionedIndex does: when the build is stopped by the caller or
+// from outside (Tracker.CancelBuild, pg_cancel_backend), its ON ONLY indexes
+// that no partition index is attached to are dropped within
+// sessionCleanupTimeout of the cleanup's start, and the error is a
+// *PartitionedIndexCancelError coded cancelled-by-caller or
+// cancelled-externally; when a partition's rows break the index, the build
+// unwinds (*PartitionedIndexUnwindError). Each ON ONLY index's drop first
+// proves the attach's table lock held by its own session. With that lock lost the
+// attach drops nothing, and the error is a *PartitionedIndexLockLostError,
+// coded invariant-violation, that names each index the build left with its
+// DROP statement. The leaf indexes stay, and the rerun recovers them.
 //
 // A pool smaller than a concurrent index build needs is refused with
 // ErrPoolTooSmall before the lock is taken.
@@ -241,8 +273,11 @@ func AttachPartitionOnline(ctx context.Context, cfg dbconn.Config, pool *pgxpool
 // the index step's concurrent builds runs, the tracker's Progress reads the
 // server's progress of that build, and Tracker.CancelBuild stops it: the
 // run then fails with ErrCancelledExternally inside the *InvalidIndexError
-// the build leaves, and a rerun removes that index and builds it again. The
-// call never calls Start or Finish.
+// the build leaves, and a rerun removes that index and builds it again. On
+// a table that is itself partitioned, that error is inside the
+// *PartitionedIndexCancelError of the table's partitioned index build,
+// coded cancelled-externally (see AttachPartitionOnline). The call never
+// calls Start or Finish.
 func AttachPartitionOnlineAsStep(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, pt preflight.PreflightedTable, sql string, o AttachPartitionOptions, at RunStep) (AttachPartitionReport, error) {
 	if err := at.validate(); err != nil {
 		return AttachPartitionReport{}, err
@@ -271,14 +306,20 @@ func attachPartitionWith(ctx context.Context, cfg dbconn.Config, pool *pgxpool.P
 		start = tracker.Now()
 	}
 	ran := false
-	err = runUnderParentLock(ctx, cfg, pool, pt.Schema(), pt.Table(), "the online attach", func(lockedCtx context.Context) error {
+	var stepErr error
+	err = runUnderParentLockThen(ctx, cfg, pool, pt.Schema(), pt.Table(), "the online attach", func(lockedCtx context.Context) error {
 		ran = true
 		f := attachPartitionFlow{pool: pool, st: st, attach: attach, create: create, searchPath: AttemptSearchPath(pt.Schema(), nil), opts: o, tracker: tracker, runStep: runStep, rep: &rep}
-		return f.run(lockedCtx)
-	})
+		stepErr = f.run(lockedCtx)
+		return stepErr
+	}, afterAttachIndexStop(pt))
 	if !ran {
 		return rep, err
 	}
+	// INV: LK-1 — a lost lock dropped nothing; the error names what the
+	// index step's partitioned build created and left, still coded
+	// invariant-violation.
+	err = withAttachIndexLockLostLeftovers(ctx, err, stepErr)
 	rep.Duration = elapsedSince(tracker, start)
 	return rep, err
 }
@@ -461,8 +502,12 @@ func (f attachPartitionFlow) readMembership(ctx context.Context, table attachTab
 // one with inheritance children, a partitioned one whose tree
 // requireAttachTableTree refuses or that a unique
 // index or key of the parent cannot be built on (requireAttachUniqueKeys),
-// and a DEFAULT partition whose write window the caller did not accept. It
-// is the last refusal before the attach gives the table anything.
+// one with a column the constraint step could not set NOT NULL
+// (requireAttachNotNullsSupported) or that the index step could not give
+// a parent index or key
+// (requireAttachIndexesSupported), and a DEFAULT partition whose write
+// window the caller did not accept. It is the last refusal before the
+// attach gives the table anything.
 func (f attachPartitionFlow) refusePrepare(ctx context.Context, m attachMembership, table attachTable, target attachPartitionTarget) error {
 	if m.isPartition || len(m.parents) > 0 {
 		return fmt.Errorf("%w: %s is a partition or inheritance child of table %v", ErrAttachPartitionTable, table.qualified(), m.parents)
@@ -478,6 +523,15 @@ func (f attachPartitionFlow) refusePrepare(ctx context.Context, m attachMembersh
 			return err
 		}
 	} else if err := f.refuseInheritanceParent(ctx, table); err != nil {
+		return err
+	}
+	err := briefTx{pool: f.pool}.read(ctx, "read the NOT NULL columns and indexes of "+table.qualified()+" and of its partitioned parent", func(ctx context.Context, q querier) error {
+		if err := requireAttachNotNullsSupported(ctx, q, target.parentOID, table); err != nil {
+			return err
+		}
+		return requireAttachIndexesSupported(ctx, q, target.parentOID, table.node())
+	})
+	if err != nil {
 		return err
 	}
 	if target.hasDefault() {
@@ -530,6 +584,7 @@ func (f attachPartitionFlow) attachTarget(ctx context.Context, table attachTable
 		return err
 	}
 	f.rep.Bound, f.rep.Attached = res.bound, res.action == attachPartitionAttached
+	f.rep.TableScan, f.rep.DefaultScan = res.tableScan, res.defaultScan
 	return nil
 }
 
@@ -733,7 +788,7 @@ func resolveAttachName(ctx context.Context, tx pgx.Tx, schema, name string) (uin
 // the attach needs to change only the catalog.
 func (f attachPartitionFlow) prepare(ctx context.Context, parentOID uint32, m attachMembership, table attachTable, target attachPartitionTarget) error {
 	if err := f.refusePrepare(ctx, m, table, target); err != nil {
-		return err
+		return prepareRefusal{err: err}
 	}
 	stale, err := dropOtherBoundProofs(ctx, f.pool, target.bound, f.opts.HolderWait, f.tracker, everyBoundProof)
 	for _, name := range stale {

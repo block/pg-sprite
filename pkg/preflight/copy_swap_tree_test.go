@@ -24,7 +24,8 @@ func TestCopySwapTreeShapeAdmitsARootThePlainCheckRefuses(t *testing.T) {
 }
 
 // The tree check drops only the partitioned cause: a root with another
-// cause is refused for that one, which becomes the primary.
+// cause is refused for that one. A capability boundary leads an
+// environmental cause, so the primary is what the operator can't fix.
 func TestCopySwapTreeShapeRefusesARootForItsOtherCauses(t *testing.T) {
 	f := treeRootShape()
 	f.otherOwnerPartitions = []string{"app.events_2025 owned by archiver"}
@@ -32,12 +33,12 @@ func TestCopySwapTreeShapeRefusesARootForItsOtherCauses(t *testing.T) {
 	err := copySwapTreeShapeError(f, "events")
 	var shapeErr *UnsupportedCopySwapShapeError
 	require.ErrorAs(t, err, &shapeErr)
-	assert.Equal(t, CopySwapCausePartitionOwner, shapeErr.Cause)
+	assert.Equal(t, CopySwapCausePKUnsupported, shapeErr.Cause)
 	var causes []CopySwapRefusalCause
 	for _, c := range shapeErr.Causes {
 		causes = append(causes, c.Cause)
 	}
-	assert.Equal(t, []CopySwapRefusalCause{CopySwapCausePartitionOwner, CopySwapCausePKUnsupported}, causes)
+	assert.Equal(t, []CopySwapRefusalCause{CopySwapCausePKUnsupported, CopySwapCausePartitionOwner}, causes)
 }
 
 // A partition and an inheritance parent are tree members but not a

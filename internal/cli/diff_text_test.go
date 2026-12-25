@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
+	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -525,6 +527,53 @@ func TestPlanTextCommentsOutAPartitionedForeignKeyBuild(t *testing.T) {
 	}
 }
 
+// diff --sql never prints the online partitioned retype as runnable SQL:
+// run by hand, the ALTER COLUMN TYPE rebuilds every partition's index under
+// ACCESS EXCLUSIVE on the whole tree. It is commented out and points the
+// reader at migrate.
+func TestPlanTextCommentsOutAPartitionedRetype(t *testing.T) {
+	const sql = `ALTER TABLE app.events ALTER COLUMN note TYPE character varying(20)`
+	report := plan.NewReport(plan.SourceDiff)
+	report.Schema, report.Table, report.ServerVersion = "app", "events", "16.10"
+	report.Disposition = router.DispositionExecute
+	exists := true
+	report.TableExists = &exists
+	report.Statements = []plan.Statement{{
+		SQL:         sql,
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		ExecSQL:     []string{sql},
+		Execution:   planner.ExecutionPartitionedRetype,
+		Decisions: []planner.Decision{{
+			Operation: "alter column note type",
+			Route:     planner.RouteCopyAndSwap,
+			Reason:    planner.ReasonTypeRewrite,
+		}},
+	}}
+
+	var out strings.Builder
+	require.NoError(t, writePlanText(&out, report))
+	text := out.String()
+	assert.Contains(t, text, "-- "+sql+";\n")
+	for line := range strings.SplitSeq(strings.TrimSpace(text), "\n") {
+		assert.True(t, line == "" || strings.HasPrefix(line, "--"), "the retype is not runnable as written: %q", line)
+	}
+	// A line break inside the statement does not end the comment.
+	for _, ending := range []string{"\r", "\n", "\r\n"} {
+		t.Run(fmt.Sprintf("%q", ending), func(t *testing.T) {
+			var out strings.Builder
+			require.NoError(t, writeChangeText(&out, plan.Statement{
+				SQL:         `ALTER TABLE app.events` + ending + `ALTER COLUMN note TYPE character varying(20)`,
+				Disposition: router.DispositionExecute,
+				Execution:   planner.ExecutionPartitionedRetype,
+			}))
+			_, err := statement.ParseDesired(out.String())
+			require.ErrorIs(t, err, statement.ErrEmptyDesired)
+		})
+	}
+}
+
 // The proven drop of an unfinished partitioned index build's leftover is
 // commented out of the text plan: run as written, the plain DROP INDEX skips
 // the proof that no build of the index is still running.
@@ -638,6 +687,76 @@ func TestDiffTextEmptyPlanWithAdvisoryIsNotConverged(t *testing.T) {
 	assert.Contains(t, text, "plan:\n  public.users (PostgreSQL 16.10) — no changes to run; the live table carries 1 unfinished index build the plan leaves alone\n")
 	assert.NotContains(t, text, "matches the desired schema")
 	assert.NotContains(t, text, "apply:", "nothing to run, so no apply pointer")
+}
+
+// partitionsFileAdvisories are what a partitions file's diff reports when
+// the parent holds February under another bound than the file's and holds
+// March, which the file does not declare.
+func partitionsFileAdvisories() []schemadiff.Advisory {
+	return []schemadiff.Advisory{
+		{
+			Kind:         schemadiff.AdvisoryPartitionBoundDiffers,
+			Partition:    "events_2026_02",
+			Bound:        "FOR VALUES FROM ('2026-02-01') TO ('2026-02-15')",
+			DesiredBound: "FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')",
+		},
+		{
+			Kind:      schemadiff.AdvisoryPartitionUndeclared,
+			Partition: "events_2026_03",
+			Bound:     "FOR VALUES FROM ('2026-03-01') TO ('2026-04-01')",
+		},
+	}
+}
+
+// partitionsFileReport is the empty plan a partitions file's diff reports
+// for the events parent with partitionsFileAdvisories.
+func partitionsFileReport() plan.Report {
+	report := plan.NewReport(plan.SourceDiff)
+	report.Schema, report.Table, report.ServerVersion = "public", "events", "16.10"
+	report.Disposition = router.DispositionExecute
+	exists := true
+	report.TableExists = &exists
+	report.Advisories = partitionsFileAdvisories()
+	return report
+}
+
+// An empty plan for a partitions file whose parent holds partitions the
+// file does not match is not converged either: each advisory renders as a
+// warning coded with its kind, the plan line counts partition differences
+// rather than unfinished index builds, and no invalid-index runbook is
+// pointed at.
+func TestDiffTextEmptyPlanWithPartitionAdvisories(t *testing.T) {
+	var out strings.Builder
+	require.NoError(t, writeDiffText(&out, palette{}, partitionsFileReport(), diffFraming{}))
+	text := out.String()
+	assert.True(t, strings.HasPrefix(text, "warning[partition-bound-differs]:\n  partition \"events_2026_02\" (live FOR VALUES FROM"), text)
+	assert.Contains(t, text, "warning[partition-undeclared]:\n  partition \"events_2026_03\" (FOR VALUES FROM")
+	assert.Contains(t, text, "plan:\n  public.events (PostgreSQL 16.10) — no changes to run; the live table has every partition the file declares and 2 partition differences the plan leaves alone\n")
+	assert.NotContains(t, text, "unfinished index build")
+	assert.NotContains(t, text, invalidIndexRunbookURL)
+}
+
+// The --sql script of that empty plan says the same in comment lines: a
+// note that the table has every declared partition and partitions the file
+// does not match, then one comment per advisory.
+func TestPlanTextCommentsPartitionAdvisories(t *testing.T) {
+	var out strings.Builder
+	require.NoError(t, writePlanText(&out, partitionsFileReport()))
+	assert.Equal(t, "-- no changes to run; the live table has every partition the file declares and partitions the file does not match, which the plan leaves alone\n"+
+		`-- partition-bound-differs: partition "events_2026_02" (live FOR VALUES FROM ('2026-02-01') TO ('2026-02-15'); file FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')) `+
+		schemadiff.AdvisoryPartitionBoundDiffers.Description()+"\n"+
+		`-- partition-undeclared: partition "events_2026_03" (FOR VALUES FROM ('2026-03-01') TO ('2026-04-01')) `+
+		schemadiff.AdvisoryPartitionUndeclared.Description()+"\n", out.String())
+}
+
+// Only a list made entirely of partition advisories takes the partitions
+// wording: an empty list, or one with an invalid-index advisory in it,
+// keeps the table wording.
+func TestPartitionAdvisories(t *testing.T) {
+	assert.True(t, partitionAdvisories(partitionsFileAdvisories()))
+	assert.False(t, partitionAdvisories(nil))
+	mixed := append(partitionsFileAdvisories(), schemadiff.Advisory{Kind: schemadiff.AdvisoryInvalidIndexUndeclared, Index: "events_created_idx_ccnew"})
+	assert.False(t, partitionAdvisories(mixed))
 }
 
 // A rebuild advisory rides alongside the create it explains: the statement

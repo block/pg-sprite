@@ -166,6 +166,11 @@ func TestDesiredFileWithoutForeignKeysRefusesForeignKeySchema(t *testing.T) {
 			sql:  "CREATE TYPE mood AS ENUM ('happy', 'sad');",
 			want: "--foreign-key-schema does not apply to an enum type file, which declares no foreign key",
 		},
+		"partitions": {
+			sql: `CREATE TABLE events_2026_01 PARTITION OF events
+	FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');`,
+			want: "--foreign-key-schema does not apply to a partitions file, which declares no foreign key",
+		},
 	} {
 		t.Run("migrate "+name, func(t *testing.T) {
 			var out strings.Builder
@@ -183,6 +188,26 @@ func TestDesiredFileWithoutForeignKeysRefusesForeignKeySchema(t *testing.T) {
 			require.NoError(t, err)
 			var out strings.Builder
 			require.EqualError(t, root.Diff.run(t.Context(), &out), tc.want)
+			assert.Empty(t, out.String())
+		})
+	}
+}
+
+// A partitions file only ever creates partitions, so --allow-destructive
+// has nothing to acknowledge and is refused before connecting, in the dry
+// run and the run alike; the port refuses every connection, so reaching it
+// would fail differently.
+func TestDesiredPartitionsFileRefusesAllowDestructive(t *testing.T) {
+	const partitions = `CREATE TABLE events_2026_01 PARTITION OF events
+	FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');`
+	for name, dryRun := range map[string]bool{"dry run": true, "run": false} {
+		t.Run(name, func(t *testing.T) {
+			cmd := desiredCommand(t, "postgres://localhost:1/test", "public", partitions,
+				"--allow-destructive", "public.events", "--expect-fingerprint", "sha256:reviewed")
+			cmd.DryRun = dryRun
+			var out strings.Builder
+			err := cmd.run(t.Context(), &out)
+			require.EqualError(t, err, "--allow-destructive does not apply to a partitions file: a run only creates partitions, and no plan drops one")
 			assert.Empty(t, out.String())
 		})
 	}
