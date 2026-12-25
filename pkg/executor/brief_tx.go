@@ -45,12 +45,10 @@ func (b briefTx) run(ctx context.Context, what string, path []string, commit boo
 	defer func() {
 		// Redundant safety closer: after a successful Commit this returns the
 		// guaranteed ErrTxClosed, and on a failure path a rollback error only
-		// means the connection died, which aborts the transaction anyway. It
-		// runs detached and bounded so a cancelled run still reaches the
-		// server and a wedged socket cannot hold the build.
-		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
-		defer cancel()
-		_ = tx.Rollback(rollbackCtx)
+		// means the connection died, which aborts the transaction anyway.
+		// INV: LK-2 — it runs detached and bounded so a cancelled run still
+		// reaches the server and a wedged socket cannot hold the build.
+		_ = rollbackBounded(ctx, tx)
 	}()
 
 	lockMS, statementMS, err := txBudgets(ctx, tx)
