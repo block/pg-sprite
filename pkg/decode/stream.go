@@ -115,8 +115,8 @@ type Stream struct {
 	// first change arrives.
 	relations map[uint32]*relation
 	// leaves maps each leaf partition of a partition tree's target to its
-	// name, as the tree read found them when the stream opened; it is nil
-	// for a plain table's stream.
+	// name, as the run read them (ReadTreeLeaves); it is nil for a plain
+	// table's stream.
 	leaves        map[uint32]string
 	inTransaction bool
 	// xid is the transaction being yielded, from its BEGIN; every change
@@ -140,8 +140,33 @@ type Stream struct {
 // resume sees again what it applied but never confirmed. The exported
 // snapshot of a Slot is unaffected, since the slot's own connection is not
 // used. The caller closes the stream on every path: until Close, its
-// heartbeat keeps the connection answered and the slot held.
+// heartbeat keeps the connection answered and the slot held. A partition
+// tree's root opens with OpenTreeStream instead.
 func OpenStream(ctx context.Context, cfg dbconn.Config, catalog dbconn.RowQuerier, target preflight.CopySwapTarget, from LSN) (*Stream, error) {
+	if target.Tree() {
+		return nil, fmt.Errorf("%w: ST-3: %s.%s is a partition tree's root, whose stream opens with the run's leaves",
+			ErrInvariantViolation, target.Schema(), target.Table())
+	}
+	return openStream(ctx, cfg, catalog, TreeLeaves{target: target}, from)
+}
+
+// OpenTreeStream is OpenStream for a partition tree's root: the stream
+// decodes the run's leaves, which the run read once for the root with
+// ReadTreeLeaves, and names on each change the leaf it was written to.
+// Before it starts, it reads the tree's leaves again and refuses with
+// ErrSourceTreeChanged when they are no longer the run's, so a partition
+// attached between two streams of a run never joins the second.
+func OpenTreeStream(ctx context.Context, cfg dbconn.Config, catalog dbconn.RowQuerier, leaves TreeLeaves, from LSN) (*Stream, error) {
+	if len(leaves.byOID) == 0 {
+		return nil, fmt.Errorf("%w: ST-3: a tree's stream opens with the leaves a run read for its root", ErrInvariantViolation)
+	}
+	return openStream(ctx, cfg, catalog, leaves, from)
+}
+
+// openStream opens the stream for OpenStream and OpenTreeStream on
+// run.target; run carries no leaves for a plain table.
+func openStream(ctx context.Context, cfg dbconn.Config, catalog dbconn.RowQuerier, run TreeLeaves, from LSN) (*Stream, error) {
+	target := run.target
 	name, err := decodingName(target)
 	if err != nil {
 		return nil, err
@@ -166,12 +191,10 @@ func OpenStream(ctx context.Context, cfg dbconn.Config, catalog dbconn.RowQuerie
 			ErrInvariantViolation, identity.database, target.Database()), conn.Close(ctx))
 	}
 
-	var leaves map[uint32]string
 	if target.Tree() {
-		// INV: ST-3 — a tree's stream decodes its leaves, and only the
-		// leaves the tree had when it opened.
-		leaves, err = readTreeLeaves(ctx, catalog, target)
-		if err != nil {
+		// INV: ST-3 — a tree's stream decodes the run's leaves, and opens
+		// only while they are still the tree's.
+		if err := requireRunLeaves(ctx, catalog, run); err != nil {
 			return nil, errors.Join(fmt.Errorf("open stream from slot %s: %w", name, err), conn.Close(ctx))
 		}
 	}
@@ -193,7 +216,7 @@ func OpenStream(ctx context.Context, cfg dbconn.Config, catalog dbconn.RowQuerie
 	}
 	clock := progress.WallClock{}
 	s := &Stream{conn: conn, slotName: name, target: target, start: from, delivered: from, clock: clock, lastReport: clock.Now(),
-		relations: make(map[uint32]*relation), leaves: leaves}
+		relations: make(map[uint32]*relation), leaves: run.byOID}
 	s.startHeartbeat(context.WithoutCancel(ctx), heartbeatInterval(senderTimeout))
 	return s, nil
 }
@@ -467,17 +490,22 @@ func (s *Stream) recordRelation(msg *pglogrepl.RelationMessage) error {
 }
 
 // expectedRelation is what a relation message must describe: the target
-// table for a plain table's stream, and for a partition tree's the leaf
-// partition the message's OID was when the stream opened. An OID that was
-// no leaf of the tree then is ErrSourceTreeChanged.
+// table for a plain table's stream, and for a partition tree's the run's
+// leaf partition of the message's OID. An OID that is not one of the run's
+// leaves, and a leaf the message names otherwise than the run read it, one
+// renamed or moved to another schema since, are ErrSourceTreeChanged.
 func (s *Stream) expectedRelation(msg *pglogrepl.RelationMessage) (relationTarget, error) {
 	if s.leaves == nil {
 		return s.target, nil
 	}
 	name, ok := s.leaves[msg.RelationID]
 	if !ok {
-		return nil, fmt.Errorf("%w: stream for the tree rooted at %s.%s decoded relation %s.%s, OID %d, which was not a leaf partition of the tree when the stream opened",
+		return nil, fmt.Errorf("%w: stream for the tree rooted at %s.%s decoded relation %s.%s, OID %d, which is not one of the run's leaf partitions",
 			ErrSourceTreeChanged, s.target.Schema(), s.target.Table(), msg.Namespace, msg.RelationName, msg.RelationID)
+	}
+	if msg.Namespace != s.target.Schema() || msg.RelationName != name {
+		return nil, fmt.Errorf("%w: stream for the tree rooted at %s.%s decoded leaf %s.%s, OID %d, as %s.%s",
+			ErrSourceTreeChanged, s.target.Schema(), s.target.Table(), s.target.Schema(), name, msg.RelationID, msg.Namespace, msg.RelationName)
 	}
 	return leafTarget{schema: s.target.Schema(), table: name, pkColumn: s.target.PKColumn(), oid: msg.RelationID}, nil
 }

@@ -35,6 +35,8 @@ func newTreeSlotFixture(t *testing.T) slotFixture {
 		preflight.CopySwapEnvironment{LogicalDecoding: true, FreeDiskBytes: testutil.UnlimitedDisk})
 	require.NoError(t, err)
 	f.target = target
+	f.leaves, err = decode.ReadTreeLeaves(t.Context(), f.pool, target)
+	require.NoError(t, err)
 	return f
 }
 
@@ -119,6 +121,121 @@ func TestStreamStopsOnAChangeToAPartitionAddedAfterItOpened(t *testing.T) {
 	assert.ErrorContains(t, err, fmt.Sprintf("%s.events_later", f.schema))
 	_, err = stream.Next(t.Context(), streamWait)
 	assert.ErrorIs(t, err, decode.ErrSourceTreeChanged, "a stopped stream stays stopped")
+}
+
+// openTreeStreamError opens a tree's stream with leaves and returns why it
+// refused; a stream that opens instead is closed, so its hold on the slot
+// does not outlast the test, and the test fails.
+func (f slotFixture) openTreeStreamError(t *testing.T, leaves decode.TreeLeaves, from decode.LSN) error {
+	t.Helper()
+	stream, err := decode.OpenTreeStream(t.Context(), f.cfg, f.pool, leaves, from)
+	if err == nil {
+		assert.NoError(t, stream.Close(t.Context()))
+		require.FailNow(t, "the tree's stream opened")
+	}
+	return err
+}
+
+// A run reads its leaves once, and every stream of the run opens with them.
+// A partition that already holds rows, attached between the run's first
+// stream and its next, would hold rows the copy never read, and logical
+// decoding carries no DDL: the next stream refuses to open, naming the new
+// leaf, rather than take it into the run.
+func TestOpenTreeStreamRefusesALeafAttachedBetweenTwoStreamsOfARun(t *testing.T) {
+	f := newTreeSlotFixture(t)
+	slot := f.createSlot(t)
+	first := f.openStream(t, slot.ConsistentPoint())
+	require.NoError(t, first.Close(t.Context()))
+
+	f.exec(t, `
+		CREATE TABLE %s.events_more (
+			id bigint PRIMARY KEY,
+			note text
+		)`)
+	f.exec(t, `INSERT INTO %s.events_more (id, note) VALUES (3500, 'held before the attach')`)
+	f.exec(t, `ALTER TABLE %[1]s.events ATTACH PARTITION %[1]s.events_more FOR VALUES FROM (3000) TO (4000)`)
+
+	err := f.openTreeStreamError(t, f.leaves, slot.ConsistentPoint())
+	require.ErrorIs(t, err, decode.ErrSourceTreeChanged)
+	assert.ErrorContains(t, err, "events_more (OID")
+	assert.ErrorContains(t, err, "is a leaf now")
+}
+
+// A leaf detached between two streams of a run is no longer published, so
+// its later changes would never reach the shadow's copy of it: the next
+// stream refuses to open, naming the leaf the run had.
+func TestOpenTreeStreamRefusesALeafDetachedBetweenTwoStreamsOfARun(t *testing.T) {
+	f := newTreeSlotFixture(t)
+	slot := f.createSlot(t)
+
+	f.exec(t, `ALTER TABLE %[1]s.events DETACH PARTITION %[1]s.events_low`)
+
+	err := f.openTreeStreamError(t, f.leaves, slot.ConsistentPoint())
+	require.ErrorIs(t, err, decode.ErrSourceTreeChanged)
+	assert.ErrorContains(t, err, "events_low (OID")
+	assert.ErrorContains(t, err, "was a leaf of the run")
+}
+
+// A leaf renamed while a stream runs keeps its OID, so its next change
+// arrives under a name the run's copy does not know it by: the stream stops
+// with ErrSourceTreeChanged, as for any other change to the tree.
+func TestStreamStopsOnALeafRenamedWhileItRuns(t *testing.T) {
+	f := newTreeSlotFixture(t)
+	slot := f.createSlot(t)
+	stream := f.openStream(t, slot.ConsistentPoint())
+
+	f.exec(t, `INSERT INTO %s.events (id, note) VALUES (5, 'low')`)
+	assert.Equal(t, "events_low", nextChange(t, stream).Partition)
+
+	f.exec(t, `ALTER TABLE %s.events_low RENAME TO events_first`)
+	f.exec(t, `INSERT INTO %s.events (id, note) VALUES (6, 'low again')`)
+
+	err := nextError(t, stream)
+	require.ErrorIs(t, err, decode.ErrSourceTreeChanged)
+	assert.ErrorContains(t, err, fmt.Sprintf("as %s.events_first", f.schema))
+}
+
+// A tree's root does not open through OpenStream, which would read no
+// leaf, nor through OpenTreeStream with no leaves of a run.
+func TestTreeStreamEntryPointsRefuseATreeWithoutTheRunsLeaves(t *testing.T) {
+	f := newTreeSlotFixture(t)
+	slot := f.createSlot(t)
+
+	_, err := decode.OpenStream(t.Context(), f.cfg, f.pool, f.target, slot.ConsistentPoint())
+	require.ErrorIs(t, err, decode.ErrInvariantViolation)
+	err = f.openTreeStreamError(t, decode.TreeLeaves{}, slot.ConsistentPoint())
+	require.ErrorIs(t, err, decode.ErrInvariantViolation)
+}
+
+// A root dropped and recreated as a plain table under its name is no
+// longer the partitioned table the target was proven for, so its leaves
+// are not read: a stream would otherwise accept no relation at all.
+func TestReadTreeLeavesRefusesARootThatIsNoLongerPartitioned(t *testing.T) {
+	f := newTreeSlotFixture(t)
+
+	f.exec(t, `DROP TABLE %s.events`)
+	f.exec(t, `
+		CREATE TABLE %s.events (
+			id bigint PRIMARY KEY,
+			note text
+		)`)
+	_, err := decode.ReadTreeLeaves(t.Context(), f.pool, f.target)
+	require.ErrorIs(t, err, decode.ErrInvariantViolation)
+}
+
+// A root renamed after it was proven keeps its OID, its kind, and its
+// leaves, but is no longer the table the target names: its leaves are not
+// read, so no stream of the run opens on it.
+func TestOpenTreeStreamRefusesARootRenamedSinceItWasProven(t *testing.T) {
+	f := newTreeSlotFixture(t)
+	slot := f.createSlot(t)
+
+	f.exec(t, `ALTER TABLE %s.events RENAME TO events_renamed`)
+
+	_, err := decode.ReadTreeLeaves(t.Context(), f.pool, f.target)
+	require.ErrorIs(t, err, decode.ErrInvariantViolation)
+	err = f.openTreeStreamError(t, f.leaves, slot.ConsistentPoint())
+	require.ErrorIs(t, err, decode.ErrInvariantViolation)
 }
 
 // A plain table's changes carry no partition.
