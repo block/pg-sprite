@@ -103,11 +103,13 @@ func markWAL(ctx context.Context, db txBeginner) (decode.LSN, error) {
 	return marker, nil
 }
 
-// rollback rolls tx back after a failure, outliving the caller's context
-// since a cancelled statement is one way here; a transaction the server
-// has already ended reports nothing.
+// rollback rolls tx back after a failure through dbconn.RollbackBounded,
+// outliving the caller's context, since a cancelled statement is one way
+// here, and capped, since the drain runs inside the swap's ACCESS
+// EXCLUSIVE window; a transaction the server has already ended reports
+// nothing.
 func rollback(ctx context.Context, tx pgx.Tx) error {
-	err := tx.Rollback(context.WithoutCancel(ctx))
+	err := dbconn.RollbackBounded(ctx, tx)
 	if err == nil || errors.Is(err, pgx.ErrTxClosed) {
 		return nil
 	}

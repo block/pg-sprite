@@ -94,6 +94,12 @@ func SwapOnce(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSes
 	return err
 }
 
+// MarkDrainWAL is the drain's WAL marker, in a transaction of its own on
+// pool, so a test can stop it between its BEGIN and its marker.
+func MarkDrainWAL(ctx context.Context, pool *pgxpool.Pool) (decode.LSN, error) {
+	return markWAL(ctx, pool)
+}
+
 // DropWriteFenceFromOld is the step of a run kept through KeepOld that
 // takes the write fence off the retained source.
 func DropWriteFenceFromOld(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, swapped SwappedTable) error {

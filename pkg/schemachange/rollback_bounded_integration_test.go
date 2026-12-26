@@ -61,6 +61,19 @@ func swappedOrders(t *testing.T) (shadowFixture, *dbconn.TableLockSession, schem
 	return f, s.lock, swapped
 }
 
+// The cutover's drain marks the WAL in a transaction of its own while the
+// swap holds ACCESS EXCLUSIVE on the table, so a marker stopped between its
+// BEGIN and its marker must give way at the rollback's cap too, or the swap
+// never reaches its own bounded rollback and keeps the lock.
+func TestDrainWALMarkerStoppedBeforeItsMarkerRollsBackWithinTheCap(t *testing.T) {
+	f := newShadowFixture(t)
+
+	testutil.RequireRollbackGivesWay(t, f.stopped("begin", "", func(ctx context.Context, pool *pgxpool.Pool) error {
+		_, err := schemachange.MarkDrainWAL(ctx, pool)
+		return err
+	}))
+}
+
 // The swap stopped once it holds ACCESS EXCLUSIVE on the source and the
 // shadow, before it renames either, gives way at the rollback's cap and
 // leaves the source live.
