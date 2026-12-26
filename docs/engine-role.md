@@ -188,7 +188,10 @@ refusal means a worker that errors and retries until the run completes or is aba
 the publisher retaining WAL for the subscription's slot meanwhile. The trigger calls a
 function of the same name in the engine's own `pgsprite` schema, created once per database as
 the engine role and owned by it, so the table's owner needs no access to that schema for the
-fence to fire. The fence stays on a stopped run's source until the run is resumed or
+fence to fire. PostgreSQL fires a statement trigger only for a statement that names the
+relation it is on, so a write naming a partition passes a fence on its root alone: a
+partitioned source is fenced on the root and on every partition under it, at every depth, in
+one transaction, and the swap confirms each of them. The fence stays on a stopped run's source until the run is resumed or
 abandoned (`DropWriteFence`); a completed run carries it to the retained `_old` table with
 the swap, where it is dropped with the table or, under `KeepOld`, taken off so the retained
 table can be renamed back and take writes at once.

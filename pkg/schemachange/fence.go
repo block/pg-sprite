@@ -134,7 +134,9 @@ const writeFenceShapeSQL = `
 // disabled, or enabled for origin sessions only, comes back enabled
 // ALWAYS. The trigger is created as the engine role, not the owner: the
 // function lives in the engine's schema, and the owner needs no access to
-// that schema for the trigger to fire.
+// that schema for the trigger to fire. A partition tree's root is fenced
+// together with every partition under it (fencedRelations), in the same
+// transaction.
 func installWriteFence(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, opts Options) error {
 	if err := requireTableLock(lock, target.Schema(), target.Table()); err != nil {
 		return err
@@ -169,22 +171,37 @@ func installWriteFence(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.Tab
 	if _, err := tx.Exec(ctx, writeFenceFunctionSQL); err != nil {
 		return fmt.Errorf("create write fence function %s.%s: %w", preflight.EngineSchema, WriteFenceTrigger, err)
 	}
-	source := pgx.Identifier{target.Schema(), target.Table()}.Sanitize()
+	relations, err := fencedRelations(ctx, tx, target.Schema(), target.Table())
+	if err != nil {
+		return err
+	}
+	for _, relation := range relations {
+		if err := installFenceOn(ctx, tx, relation); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit write fence install: %w", err)
+	}
+	return nil
+}
+
+// installFenceOn creates or replaces the fence trigger on one relation and
+// enables it ALWAYS.
+func installFenceOn(ctx context.Context, tx pgx.Tx, relation pgx.Identifier) error {
+	source := relation.Sanitize()
 	function := pgx.Identifier{preflight.EngineSchema, WriteFenceTrigger}.Sanitize()
 	create := "CREATE OR REPLACE TRIGGER " + pgx.Identifier{WriteFenceTrigger}.Sanitize() +
 		" BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON " + source +
 		" FOR EACH STATEMENT EXECUTE FUNCTION " + function + "()"
 	if _, err := tx.Exec(ctx, create); err != nil {
-		return fmt.Errorf("install write fence on %s.%s: %w", target.Schema(), target.Table(), err)
+		return fmt.Errorf("install write fence on %s: %w", source, err)
 	}
 	// INV: CO-1 — a session in replica role fires no ORIGIN trigger, so the
 	// fence must be ALWAYS to refuse its writes too.
 	enable := "ALTER TABLE " + source + " ENABLE ALWAYS TRIGGER " + pgx.Identifier{WriteFenceTrigger}.Sanitize()
 	if _, err := tx.Exec(ctx, enable); err != nil {
-		return fmt.Errorf("enable write fence always on %s.%s: %w", target.Schema(), target.Table(), err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit write fence install: %w", err)
+		return fmt.Errorf("enable write fence always on %s: %w", source, err)
 	}
 	return nil
 }
@@ -197,23 +214,39 @@ func installWriteFence(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.Tab
 // than assumed; a source whose fence was disabled, dropped, or replaced by
 // a trigger that fires for fewer statements since the pass may have taken
 // writes the pass never saw, and the run stops there for a fresh install
-// and a fresh pass.
+// and a fresh pass. A tree's proof holds only while every partition the
+// build paired is fenced too, since a write naming a partition passes the
+// root's fence, so each one is read under the same lock.
 func confirmWriteFence(ctx context.Context, tx pgx.Tx, built BuiltShadow) error {
-	schema, table := built.Schema(), built.SourceTable()
+	if err := confirmFenceOn(ctx, tx, built.SourceOID(), built.Schema()+"."+built.SourceTable()); err != nil {
+		return err
+	}
+	for _, p := range built.tree.partitions {
+		if err := confirmFenceOn(ctx, tx, p.sourceOID, built.Schema()+"."+p.source); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// confirmFenceOn refuses relation oid, which name names as schema.table for
+// the refusal, unless it carries the engine's fence of the install's shape,
+// enabled ALWAYS.
+func confirmFenceOn(ctx context.Context, tx pgx.Tx, oid uint32, name string) error {
 	var enabled string
-	err := tx.QueryRow(ctx, writeFenceStateSQL, built.SourceOID(), WriteFenceTrigger, preflight.EngineSchema, writeFenceTriggerType).Scan(&enabled)
+	err := tx.QueryRow(ctx, writeFenceStateSQL, oid, WriteFenceTrigger, preflight.EngineSchema, writeFenceTriggerType).Scan(&enabled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// INV: CO-1
-		return refuse(CauseCutoverUnfenced, nil, "source %s.%s carries no %s trigger of the fence's shape calling %s.%s, so the quiesced proof no longer holds",
-			schema, table, WriteFenceTrigger, preflight.EngineSchema, WriteFenceTrigger)
+		return refuse(CauseCutoverUnfenced, nil, "source %s carries no %s trigger of the fence's shape calling %s.%s, so the quiesced proof no longer holds",
+			name, WriteFenceTrigger, preflight.EngineSchema, WriteFenceTrigger)
 	}
 	if err != nil {
-		return fmt.Errorf("read write fence on %s.%s: %w", schema, table, err)
+		return fmt.Errorf("read write fence on %s: %w", name, err)
 	}
 	if enabled != triggerEnabledAlways {
 		// INV: CO-1
-		return refuse(CauseCutoverUnfenced, nil, "the write fence on %s.%s has tgenabled %q, not %q, so a write could pass it",
-			schema, table, enabled, triggerEnabledAlways)
+		return refuse(CauseCutoverUnfenced, nil, "the write fence on %s has tgenabled %q, not %q, so a write could pass it",
+			name, enabled, triggerEnabledAlways)
 	}
 	return nil
 }
@@ -260,11 +293,12 @@ func refusesApplicationWrites(enabled string) bool {
 // is dropped with it, or taken off it under KeepOld. The drop runs in one
 // bounded transaction and only while the caller holds the table lock, so
 // it cannot race a run on the same table, and it refuses anything under
-// the source's name that is not a plain table owned by the proof's owner
-// (ST-5). A source without the fence is left as it is. The answer does not
-// depend on the pool's session search_path: the drop's transaction searches the
-// catalog alone, so a caller-built pool with another schema ahead of it
-// gets the same verdict.
+// the source's name that is not a table of the proof's kind owned by the
+// proof's owner (ST-5). A tree's root and every partition under it are
+// unfenced together. A source without the fence is left as it is. The
+// answer does not depend on the pool's session search_path: the drop's
+// transaction searches the catalog alone, so a caller-built pool with
+// another schema ahead of it gets the same verdict.
 func DropWriteFence(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, opts Options) error {
 	return dropWriteFenceOf(ctx, pool, lock, target, opts)
 }
@@ -326,7 +360,8 @@ func dropWriteFenceFromOld(ctx context.Context, pool *pgxpool.Pool, lock *dbconn
 
 // dropWriteFence drops the fence trigger from schema.table once prove has
 // confirmed, inside the transaction, that the relation under the name is
-// the one the caller means.
+// the one the caller means, and from every partition under it when it is
+// partitioned (fencedRelations).
 func dropWriteFence(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, opts Options, prove func(context.Context, pgx.Tx) error, schema, table string) error {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -348,12 +383,27 @@ func dropWriteFence(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableL
 	if err := prove(ctx, tx); err != nil {
 		return err
 	}
-	drop := "DROP TRIGGER IF EXISTS " + pgx.Identifier{WriteFenceTrigger}.Sanitize() + " ON " + pgx.Identifier{schema, table}.Sanitize()
-	if _, err := tx.Exec(ctx, drop); err != nil {
-		return fmt.Errorf("drop write fence from %s.%s: %w", schema, table, err)
+	if err := dropFenceTriggers(ctx, tx, schema, table); err != nil {
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit write fence drop: %w", err)
+	}
+	return nil
+}
+
+// dropFenceTriggers drops the fence trigger, where there is one, from
+// every relation the fence of schema.table is on (fencedRelations).
+func dropFenceTriggers(ctx context.Context, tx pgx.Tx, schema, table string) error {
+	relations, err := fencedRelations(ctx, tx, schema, table)
+	if err != nil {
+		return err
+	}
+	for _, relation := range relations {
+		drop := "DROP TRIGGER IF EXISTS " + pgx.Identifier{WriteFenceTrigger}.Sanitize() + " ON " + relation.Sanitize()
+		if _, err := tx.Exec(ctx, drop); err != nil {
+			return fmt.Errorf("drop write fence from %s: %w", relation.Sanitize(), err)
+		}
 	}
 	return nil
 }
@@ -375,10 +425,12 @@ func pinCatalogSearchPath(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
-// checkSource confirms that the source's name is borne by a plain table
-// owned by the proof's owner. Nothing under the name is ErrSourceNotFound;
-// another kind of relation, or a table of another owner, is refused as a
-// foreign relation (ST-5), since the proof was minted for neither.
+// checkSource confirms that the source's name is borne by a table of the
+// proof's kind — a partitioned table for a tree's root, a plain table
+// otherwise — owned by the proof's owner. Nothing under the name is
+// ErrSourceNotFound; another kind of relation, or a table of another
+// owner, is refused as a foreign relation (ST-5), since the proof was
+// minted for neither.
 func checkSource(ctx context.Context, tx pgx.Tx, target provenTable) error {
 	schema, table := target.Schema(), target.Table()
 	var relkind, owner string
@@ -396,9 +448,9 @@ func checkSource(ctx context.Context, tx pgx.Tx, target provenTable) error {
 	if err != nil {
 		return fmt.Errorf("resolve source %s.%s: %w", schema, table, err)
 	}
-	if relkind != relkindOrdinaryTable {
+	if want, kind := sourceKind(target); relkind != want {
 		// INV: ST-5
-		return refuse(CauseForeignRelation, nil, "%s.%s is a relation of kind %q, not a table", schema, table, relkind)
+		return refuse(CauseForeignRelation, nil, "%s.%s is a relation of kind %q, not %s", schema, table, relkind, kind)
 	}
 	if owner != target.OwnerRole() {
 		// INV: ST-5
