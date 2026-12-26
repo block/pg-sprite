@@ -7,6 +7,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/block/pg-sprite/pkg/dbconn"
 )
 
 // The already-detached check of a concurrent detach. A detach the client
@@ -49,7 +51,7 @@ func (t detachTarget) detachedAlready(ctx context.Context, pool *pgxpool.Pool) (
 	defer func() {
 		// INV: LK-2 — bounded, so a stalled network cannot hold the caller
 		// past its stop.
-		_ = rollbackBounded(ctx, tx)
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 	standalone, err := t.standaloneTable(ctx, tx)
 	if err != nil {

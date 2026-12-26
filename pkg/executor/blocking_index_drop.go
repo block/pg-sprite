@@ -111,7 +111,7 @@ func executeBlockingPartitionedIndexDrop(ctx context.Context, pool *pgxpool.Pool
 		// INV: LK-2 — bounded, so a stalled network cannot hold the caller,
 		// and the tree's ACCESS EXCLUSIVE lock on a live session, past its
 		// stop.
-		_ = rollbackBounded(ctx, tx)
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 
 	// INV: AB-1 — the transaction-local budgets override every session

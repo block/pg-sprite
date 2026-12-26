@@ -1122,13 +1122,27 @@ disconnects after it still leaves the commit waiting (`pkg/executor/sync_standby
 `TestExecuteNativeRunsWithSynchronousStandbyConnected`,
 `TestCutoverRefusesWhileSynchronousStandbyMissing`).
 A transaction the executor opens and then abandons, on a stop or a refusal, or ends as a preview,
-rolls back through `rollbackBounded`, the one bound on an executor transaction's rollback after a stop: on a context
-detached from the stop, so the rollback still reaches the server, and capped at
-`sessionCleanupTimeout` (5 s), so a network that stops delivering cannot hold the caller, or the
-step's lock on a live session, past the stop. A rollback the cap ends closes its connection, and the
-pool destroys it rather than reuse it. The cap bounds the client's wait, not the server's hold: a
-server that never hears the session close keeps its locks until it does
-(`pkg/executor/rollback_bounded.go`;
+rolls back through `dbconn.RollbackBounded`, the one bound on a transaction's rollback after a stop, and so does every
+copy-and-swap and checkpoint transaction that holds more than `ACCESS SHARE`: each cutover swap
+attempt, the old-table drop, the shadow drop and `DiscardGone`'s drop of the recorded shadow, the
+write fence's install and drop, the shadow build and the shadow's `ANALYZE`, each copy chunk and
+resume clear, each verification repair, each flush, the abort of a flush or verification
+transaction whose guard fails, the cutover drain's WAL marker, which runs while the swap holds its
+lock, and the checkpoint table's `Ensure`, `Save`, and `Delete`. The rollback runs on a context detached from the stop, so it still reaches the server, and
+capped at `dbconn.RollbackTimeout` (5 s, which the executor's `sessionCleanupTimeout` is defined
+as), so a network that stops delivering cannot hold the caller, or the step's lock on a live
+session, past the stop. A rollback the cap ends closes its connection, and the pool destroys it
+rather than reuse it. The cap bounds the client's wait, not the server's hold: a server that never
+hears the session close keeps its locks until it does. A drop whose `DROP TABLE` or `DROP TRIGGER`
+is its last statement takes its `ACCESS EXCLUSIVE` there, and a stop after it fails the `COMMIT`, on
+which pgx closes the connection rather than roll back, so the bound matters for a stop before it
+(`pkg/dbconn/rollback.go`;
+`TestSwapStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestDrainWALMarkerStoppedBeforeItsMarkerRollsBackWithinTheCap`,
+`TestDropOldTableStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestDropWriteFenceStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestDropShadowStoppedBeforeItsDropRollsBackWithinTheCap`,
+`TestDropRecordedShadowStoppedBeforeItsDropRollsBackWithinTheCap`,
 `TestAcceptedBlockingStoppedUnderItsLockRollsBackWithinTheCap`,
 `TestBlockingPartitionedIndexDropStoppedUnderItsLockRollsBackWithinTheCap`,
 `TestUnfinishedPartitionedIndexDropStoppedUnderItsLockRollsBackWithinTheCap`,
