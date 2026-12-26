@@ -8,6 +8,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/applier"
 	"github.com/block/pg-sprite/pkg/checksum"
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/decode"
 	"github.com/block/pg-sprite/pkg/preflight"
 )
@@ -74,6 +75,24 @@ func AfterDiscardProof(r *Runner, hook func()) {
 // failure that a live lock session cannot be made to produce on demand.
 func JoinDiscardRelease(discardErr error, schema, table string, releaseErr error) error {
 	return joinDiscardRelease(discardErr, schema, table, releaseErr)
+}
+
+// InstallWriteFence is the fence a quiesced run installs on its source,
+// so a test can fence a partition tree, which no Run reaches yet.
+func InstallWriteFence(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget) error {
+	return installWriteFence(ctx, pool, lock, target, Options{})
+}
+
+// WithWriteFence is opts with the swap held to the write fence, as a
+// quiesced run's swap is.
+func WithWriteFence(opts CutoverOptions) CutoverOptions {
+	return opts.withWriteFence()
+}
+
+// DropWriteFenceFromOld is the unfence of a retained source a run kept
+// under KeepOld.
+func DropWriteFenceFromOld(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, swapped SwappedTable) error {
+	return dropWriteFenceFromOld(ctx, pool, lock, swapped, Options{})
 }
 
 // DiscardOrphanSlot runs the step of Runner.Discard that drops a slot no

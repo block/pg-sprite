@@ -13,12 +13,12 @@ import (
 func TestOldTreeDriftNamesEveryPartitionTheSwapDidNotLeaveThere(t *testing.T) {
 	retained := []uint32{11, 12, 13}
 
-	assert.Empty(t, oldTreeDrift(retained, []oldPartition{{oid: 11, name: "s.a"}, {oid: 12, name: "s.b"}, {oid: 13, name: "s.c"}}))
+	assert.Empty(t, oldTreeDrift(retained, []inheritedPartition{{oid: 11, name: "s.a"}, {oid: 12, name: "s.b"}, {oid: 13, name: "s.c"}}))
 	assert.Equal(t, []string{
 		"s.b has a DETACH PARTITION ... CONCURRENTLY pending",
 		"s.archive (relation 99) attached",
 		"relation 13 gone",
-	}, oldTreeDrift(retained, []oldPartition{
+	}, oldTreeDrift(retained, []inheritedPartition{
 		{oid: 11, name: "s.a"},
 		{oid: 12, name: "s.b", detachPending: true},
 		{oid: 99, name: "s.archive"},
