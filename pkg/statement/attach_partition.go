@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	pganalyze "github.com/pganalyze/pg_query_go/v6"
+	pgquery "github.com/wasilibs/go-pgquery"
 )
 
 // PartitionStrategy is how a partitioned table divides its rows, as a
@@ -192,8 +194,9 @@ func boundDatum(n *pganalyze.Node) BoundDatum {
 }
 
 // PartitionKeyElem is one column of a partition key as pg_get_partkeydef
-// prints it: a column, by name, or an expression, as the deparser renders
-// its parse tree. Collated and OpClass report an explicit COLLATE or
+// prints it: a column, by name, or an expression, as the server printed it,
+// or for one with a COLLATE or operator class as the deparser renders its
+// parse tree. Collated and OpClass report an explicit COLLATE or
 // operator class, which the server prints only when they differ from the
 // key's defaults; neither is part of Expression. The executor reads
 // Collated, to compare the key under its collation, and not OpClass: the
@@ -208,13 +211,17 @@ type PartitionKeyElem struct {
 
 // PartitionKey parses a partition key as pg_get_partkeydef prints it, such
 // as `RANGE (created_at)` or `LIST (lower(name) COLLATE "C")`, through the
-// grammar. An expression's text is its parse tree's node rendered through
-// the deparser and proven by rendering it again (renderExpression), so the
-// grammar, not the key's printed text, separates it from its COLLATE and
-// operator class.
+// grammar. A plain expression's text is the span of the printed key the
+// parser locates for it, parsed again on its own to prove it is one whole
+// expression, so any expression the server prints is read as it printed
+// it. An expression with a COLLATE or operator class has the clause inside
+// that span, so its text is instead its parse tree's node rendered through
+// the deparser and proven by rendering it again (renderExpression): the
+// grammar, not the printed text, separates it from the clause.
 func PartitionKey(keydef string) (PartitionStrategy, []PartitionKeyElem, error) {
 	const prefix = "CREATE TABLE pg_sprite_partition_key () PARTITION BY "
-	node, err := parseSingle(prefix + keydef)
+	sql := prefix + keydef
+	node, err := parseSingle(sql)
 	if err != nil {
 		return "", nil, fmt.Errorf("partition key %q: %w", keydef, err)
 	}
@@ -234,21 +241,59 @@ func PartitionKey(keydef string) (PartitionStrategy, []PartitionKeyElem, error) 
 		return "", nil, fmt.Errorf("%w: partition key %q has strategy %s", ErrUnexpectedPartitionBound, keydef, spec.GetStrategy())
 	}
 	params := spec.GetPartParams()
+	// The key list ends at the closing parenthesis, the statement's last
+	// character.
+	end := strings.LastIndexByte(sql, ')')
 	elems := make([]PartitionKeyElem, 0, len(params))
-	for _, p := range params {
+	for i, p := range params {
 		pe := p.GetPartitionElem()
 		if pe == nil {
 			return "", nil, fmt.Errorf("%w: partition key %q", ErrUnexpectedPartitionBound, keydef)
 		}
 		elem := PartitionKeyElem{Column: pe.GetName(), Collated: len(pe.GetCollation()) > 0, OpClass: len(pe.GetOpclass()) > 0}
-		if expr := pe.GetExpr(); expr != nil {
+		expr := pe.GetExpr()
+		switch {
+		case expr == nil:
+			// A column key: Column names it.
+		case elem.Collated || elem.OpClass:
 			text, err := renderExpression(expr)
 			if err != nil {
 				return "", nil, fmt.Errorf("%w: partition key %q: render a key expression: %w", ErrUnexpectedPartitionBound, keydef, err)
+			}
+			elem.Expression = text
+		default:
+			stop := end
+			if i+1 < len(params) {
+				stop = int(params[i+1].GetPartitionElem().GetLocation())
+			}
+			text, err := keyExpressionText(sql, int(pe.GetLocation()), stop)
+			if err != nil {
+				return "", nil, fmt.Errorf("partition key %q: %w", keydef, err)
 			}
 			elem.Expression = text
 		}
 		elems = append(elems, elem)
 	}
 	return strategy, elems, nil
+}
+
+// keyExpressionText cuts one plain key expression from the printed key,
+// between its own location and the next element's (or the closing
+// parenthesis). With no COLLATE or operator class, the span holds the
+// expression and the list's separating comma alone.
+func keyExpressionText(sql string, start, stop int) (string, error) {
+	if start < 0 || stop > len(sql) || start >= stop {
+		return "", fmt.Errorf("%w: key expression at %d..%d", ErrUnexpectedPartitionBound, start, stop)
+	}
+	text := strings.TrimSpace(sql[start:stop])
+	text = strings.TrimSpace(strings.TrimSuffix(text, ","))
+	tree, err := pgquery.Parse("SELECT " + text)
+	if err != nil {
+		return "", fmt.Errorf("%w: key expression %q does not parse alone: %w", ErrUnexpectedPartitionBound, text, err)
+	}
+	stmts := tree.GetStmts()
+	if len(stmts) != 1 || len(stmts[0].GetStmt().GetSelectStmt().GetTargetList()) != 1 {
+		return "", fmt.Errorf("%w: key expression %q is not one expression", ErrUnexpectedPartitionBound, text)
+	}
+	return text, nil
 }
