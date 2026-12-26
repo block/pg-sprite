@@ -157,8 +157,8 @@ func OpenStream(ctx context.Context, cfg dbconn.Config, catalog dbconn.RowQuerie
 // ErrSourceTreeChanged when they are no longer the run's, so a partition
 // attached between two streams of a run never joins the second.
 func OpenTreeStream(ctx context.Context, cfg dbconn.Config, catalog dbconn.RowQuerier, leaves TreeLeaves, from LSN) (*Stream, error) {
-	if len(leaves.byOID) == 0 {
-		return nil, fmt.Errorf("%w: ST-3: a tree's stream opens with the leaves a run read for its root", ErrInvariantViolation)
+	if !leaves.target.Tree() {
+		return nil, fmt.Errorf("%w: ST-3: a tree's stream opens with the leaves ReadTreeLeaves read for its root, and these were not", ErrInvariantViolation)
 	}
 	return openStream(ctx, cfg, catalog, leaves, from)
 }
@@ -445,8 +445,8 @@ func (s *Stream) handleWALData(xld pglogrepl.XLogData) (Delivery, bool, error) {
 		ev, err := s.decodeDelete(msg, LSN(xld.WALStart))
 		return s.deliverChange(ev, err)
 	case *pglogrepl.TruncateMessage:
-		return Delivery{}, false, fmt.Errorf("%w: TRUNCATE of %s.%s at %s",
-			ErrUnsupportedChange, s.target.Schema(), s.target.Table(), LSN(xld.WALStart))
+		return Delivery{}, false, fmt.Errorf("%w: TRUNCATE of %s at %s",
+			ErrUnsupportedChange, s.truncatedRelations(msg), LSN(xld.WALStart))
 	case *pglogrepl.TypeMessage, *pglogrepl.OriginMessage:
 		return Delivery{}, false, nil
 	default:
@@ -465,6 +465,24 @@ func (s *Stream) deliverChange(ev *ChangeEvent, err error) (Delivery, bool, erro
 	ev.Delivered = s.delivered
 	ev.Xid = s.xid
 	return Delivery{Change: ev, Delivered: s.delivered}, true, nil
+}
+
+// truncatedRelations names the relations a TRUNCATE emptied: the target
+// for a plain table's stream, and for a partition tree's each leaf by the
+// name the run read it under, or by OID when it is not one of the run's.
+func (s *Stream) truncatedRelations(msg *pglogrepl.TruncateMessage) string {
+	if s.leaves == nil {
+		return fmt.Sprintf("%s.%s", s.target.Schema(), s.target.Table())
+	}
+	named := make([]string, 0, len(msg.RelationIDs))
+	for _, id := range msg.RelationIDs {
+		if name, ok := s.leaves[id]; ok {
+			named = append(named, fmt.Sprintf("%s.%s", s.target.Schema(), name))
+			continue
+		}
+		named = append(named, fmt.Sprintf("relation %d", id))
+	}
+	return strings.Join(named, ", ")
 }
 
 // recordRelation checks a relation message against what it must describe
