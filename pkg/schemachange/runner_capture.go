@@ -119,6 +119,7 @@ func captureFailed(err error) bool {
 		decode.ErrSlotLagUnknown,
 		decode.ErrUnsupportedChange,
 		decode.ErrSourceShapeChanged,
+		decode.ErrSourceTreeChanged,
 	}
 	for _, sentinel := range sentinels {
 		if errors.Is(err, sentinel) {

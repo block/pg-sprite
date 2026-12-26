@@ -109,9 +109,15 @@ type Stream struct {
 	// keepalive; a change does not move it, since a change's XLogData
 	// carries only the change's own position.
 	serverWALEnd LSN
-	// relation is the target table as pgoutput last described it; nil
-	// until the first change arrives.
-	relation      *relation
+	// relations holds each relation as pgoutput last described it, by OID:
+	// the target table for a plain table's stream, each leaf partition
+	// that has had a change for a partition tree's. It is empty until the
+	// first change arrives.
+	relations map[uint32]*relation
+	// leaves maps each leaf partition of a partition tree's target to its
+	// name, as the run read them (ReadTreeLeaves); it is nil for a plain
+	// table's stream.
+	leaves        map[uint32]string
 	inTransaction bool
 	// xid is the transaction being yielded, from its BEGIN; every change
 	// inside it is stamped with it.
@@ -134,8 +140,33 @@ type Stream struct {
 // resume sees again what it applied but never confirmed. The exported
 // snapshot of a Slot is unaffected, since the slot's own connection is not
 // used. The caller closes the stream on every path: until Close, its
-// heartbeat keeps the connection answered and the slot held.
+// heartbeat keeps the connection answered and the slot held. A partition
+// tree's root opens with OpenTreeStream instead.
 func OpenStream(ctx context.Context, cfg dbconn.Config, catalog dbconn.RowQuerier, target preflight.CopySwapTarget, from LSN) (*Stream, error) {
+	if target.Tree() {
+		return nil, fmt.Errorf("%w: ST-3: %s.%s is a partition tree's root, whose stream opens with the run's leaves",
+			ErrInvariantViolation, target.Schema(), target.Table())
+	}
+	return openStream(ctx, cfg, catalog, TreeLeaves{target: target}, from)
+}
+
+// OpenTreeStream is OpenStream for a partition tree's root: the stream
+// decodes the run's leaves, which the run read once for the root with
+// ReadTreeLeaves, and names on each change the leaf it was written to.
+// Before it starts, it reads the tree's leaves again and refuses with
+// ErrSourceTreeChanged when they are no longer the run's, so a partition
+// attached between two streams of a run never joins the second.
+func OpenTreeStream(ctx context.Context, cfg dbconn.Config, catalog dbconn.RowQuerier, leaves TreeLeaves, from LSN) (*Stream, error) {
+	if !leaves.target.Tree() {
+		return nil, fmt.Errorf("%w: ST-3: a tree's stream opens with the leaves ReadTreeLeaves read for its root, and these were not", ErrInvariantViolation)
+	}
+	return openStream(ctx, cfg, catalog, leaves, from)
+}
+
+// openStream opens the stream for OpenStream and OpenTreeStream on
+// run.target; run carries no leaves for a plain table.
+func openStream(ctx context.Context, cfg dbconn.Config, catalog dbconn.RowQuerier, run TreeLeaves, from LSN) (*Stream, error) {
+	target := run.target
 	name, err := decodingName(target)
 	if err != nil {
 		return nil, err
@@ -160,6 +191,14 @@ func OpenStream(ctx context.Context, cfg dbconn.Config, catalog dbconn.RowQuerie
 			ErrInvariantViolation, identity.database, target.Database()), conn.Close(ctx))
 	}
 
+	if target.Tree() {
+		// INV: ST-3 — a tree's stream decodes the run's leaves, and opens
+		// only while they are still the tree's.
+		if err := requireRunLeaves(ctx, catalog, run); err != nil {
+			return nil, errors.Join(fmt.Errorf("open stream from slot %s: %w", name, err), conn.Close(ctx))
+		}
+	}
+
 	senderTimeout, err := readSenderTimeout(ctx, conn)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("open stream from slot %s: %w", name, err), conn.Close(ctx))
@@ -176,7 +215,8 @@ func OpenStream(ctx context.Context, cfg dbconn.Config, catalog dbconn.RowQuerie
 		return nil, errors.Join(fmt.Errorf("start replication from slot %s at %s: %w", name, from, err), conn.Close(ctx))
 	}
 	clock := progress.WallClock{}
-	s := &Stream{conn: conn, slotName: name, target: target, start: from, delivered: from, clock: clock, lastReport: clock.Now()}
+	s := &Stream{conn: conn, slotName: name, target: target, start: from, delivered: from, clock: clock, lastReport: clock.Now(),
+		relations: make(map[uint32]*relation), leaves: run.byOID}
 	s.startHeartbeat(context.WithoutCancel(ctx), heartbeatInterval(senderTimeout))
 	return s, nil
 }
@@ -405,8 +445,8 @@ func (s *Stream) handleWALData(xld pglogrepl.XLogData) (Delivery, bool, error) {
 		ev, err := s.decodeDelete(msg, LSN(xld.WALStart))
 		return s.deliverChange(ev, err)
 	case *pglogrepl.TruncateMessage:
-		return Delivery{}, false, fmt.Errorf("%w: TRUNCATE of %s.%s at %s",
-			ErrUnsupportedChange, s.target.Schema(), s.target.Table(), LSN(xld.WALStart))
+		return Delivery{}, false, fmt.Errorf("%w: TRUNCATE of %s at %s",
+			ErrUnsupportedChange, s.truncatedRelations(msg), LSN(xld.WALStart))
 	case *pglogrepl.TypeMessage, *pglogrepl.OriginMessage:
 		return Delivery{}, false, nil
 	default:
@@ -427,37 +467,85 @@ func (s *Stream) deliverChange(ev *ChangeEvent, err error) (Delivery, bool, erro
 	return Delivery{Change: ev, Delivered: s.delivered}, true, nil
 }
 
-// recordRelation checks a relation message against the target and against
-// the description the stream already holds; a second description that
-// differs is a shape change.
+// truncatedRelations names the relations a TRUNCATE emptied: the target
+// for a plain table's stream, and for a partition tree's each leaf by the
+// name the run read it under, or by OID when it is not one of the run's.
+func (s *Stream) truncatedRelations(msg *pglogrepl.TruncateMessage) string {
+	if s.leaves == nil {
+		return fmt.Sprintf("%s.%s", s.target.Schema(), s.target.Table())
+	}
+	named := make([]string, 0, len(msg.RelationIDs))
+	for _, id := range msg.RelationIDs {
+		if name, ok := s.leaves[id]; ok {
+			named = append(named, fmt.Sprintf("%s.%s", s.target.Schema(), name))
+			continue
+		}
+		named = append(named, fmt.Sprintf("relation %d", id))
+	}
+	return strings.Join(named, ", ")
+}
+
+// recordRelation checks a relation message against what it must describe
+// and against the description the stream already holds for that relation;
+// a second description that differs is a shape change.
 func (s *Stream) recordRelation(msg *pglogrepl.RelationMessage) error {
-	rel, err := newRelation(msg, s.target)
+	want, err := s.expectedRelation(msg)
 	if err != nil {
 		return err
 	}
-	if s.relation != nil && !s.relation.sameShape(rel) {
-		return fmt.Errorf("%w: %s.%s", ErrSourceShapeChanged, s.target.Schema(), s.target.Table())
+	rel, err := newRelation(msg, want)
+	if err != nil {
+		return err
 	}
-	s.relation = rel
+	if s.leaves != nil {
+		rel.partition = want.Table()
+	}
+	if held, ok := s.relations[rel.id]; ok && !held.sameShape(rel) {
+		return fmt.Errorf("%w: %s.%s", ErrSourceShapeChanged, msg.Namespace, msg.RelationName)
+	}
+	s.relations[rel.id] = rel
 	return nil
 }
 
+// expectedRelation is what a relation message must describe: the target
+// table for a plain table's stream, and for a partition tree's the run's
+// leaf partition of the message's OID. An OID that is not one of the run's
+// leaves, and a leaf the message names otherwise than the run read it, one
+// renamed or moved to another schema since, are ErrSourceTreeChanged.
+func (s *Stream) expectedRelation(msg *pglogrepl.RelationMessage) (relationTarget, error) {
+	if s.leaves == nil {
+		return s.target, nil
+	}
+	name, ok := s.leaves[msg.RelationID]
+	if !ok {
+		return nil, fmt.Errorf("%w: stream for the tree rooted at %s.%s decoded relation %s.%s, OID %d, which is not one of the run's leaf partitions",
+			ErrSourceTreeChanged, s.target.Schema(), s.target.Table(), msg.Namespace, msg.RelationName, msg.RelationID)
+	}
+	if msg.Namespace != s.target.Schema() || msg.RelationName != name {
+		return nil, fmt.Errorf("%w: stream for the tree rooted at %s.%s decoded leaf %s.%s, OID %d, as %s.%s",
+			ErrSourceTreeChanged, s.target.Schema(), s.target.Table(), s.target.Schema(), name, msg.RelationID, msg.Namespace, msg.RelationName)
+	}
+	return leafTarget{schema: s.target.Schema(), table: name, pkColumn: s.target.PKColumn(), oid: msg.RelationID}, nil
+}
+
 // changeRelation is the relation a change message refers to, which must be
-// the one the stream holds and must arrive inside a transaction.
+// one the stream holds a description of and must arrive inside a
+// transaction.
 func (s *Stream) changeRelation(relationID uint32, lsn LSN) (*relation, error) {
 	if !s.inTransaction {
 		return nil, fmt.Errorf("%w: ST-4: stream from slot %s at %s: change outside a transaction",
 			ErrInvariantViolation, s.slotName, lsn)
 	}
-	if s.relation == nil {
+	if len(s.relations) == 0 {
 		return nil, fmt.Errorf("%w: ST-4: stream from slot %s at %s: change before any relation",
 			ErrInvariantViolation, s.slotName, lsn)
 	}
-	if relationID != s.relation.id {
-		return nil, fmt.Errorf("%w: ST-3: stream from slot %s at %s: change to relation %d, the target is %d",
-			ErrInvariantViolation, s.slotName, lsn, relationID, s.relation.id)
+	rel, ok := s.relations[relationID]
+	if !ok {
+		return nil, fmt.Errorf("%w: ST-3: stream from slot %s at %s: change to relation %d, which no relation message described",
+			ErrInvariantViolation, s.slotName, lsn, relationID)
 	}
-	return s.relation, nil
+	return rel, nil
 }
 
 func (s *Stream) decodeInsert(msg *pglogrepl.InsertMessage, lsn LSN) (*ChangeEvent, error) {
@@ -473,7 +561,7 @@ func (s *Stream) decodeInsert(msg *pglogrepl.InsertMessage, lsn LSN) (*ChangeEve
 	if err != nil {
 		return nil, fmt.Errorf("insert at %s: %w", lsn, err)
 	}
-	return &ChangeEvent{Kind: Insert, LSN: lsn, Key: key, Columns: columns}, nil
+	return &ChangeEvent{Kind: Insert, LSN: lsn, Partition: rel.partition, Key: key, Columns: columns}, nil
 }
 
 // decodeUpdate reads the new image and, when pgoutput sent an old tuple —
@@ -493,7 +581,7 @@ func (s *Stream) decodeUpdate(msg *pglogrepl.UpdateMessage, lsn LSN) (*ChangeEve
 	if err != nil {
 		return nil, fmt.Errorf("update at %s: %w", lsn, err)
 	}
-	ev := &ChangeEvent{Kind: Update, LSN: lsn, Key: key, Columns: columns}
+	ev := &ChangeEvent{Kind: Update, LSN: lsn, Partition: rel.partition, Key: key, Columns: columns}
 	if msg.OldTuple != nil {
 		oldKey, err := decodeKey(rel, msg.OldTuple)
 		if err != nil {
@@ -517,7 +605,7 @@ func (s *Stream) decodeDelete(msg *pglogrepl.DeleteMessage, lsn LSN) (*ChangeEve
 	if err != nil {
 		return nil, fmt.Errorf("delete at %s: %w", lsn, err)
 	}
-	return &ChangeEvent{Kind: Delete, LSN: lsn, Key: key}, nil
+	return &ChangeEvent{Kind: Delete, LSN: lsn, Partition: rel.partition, Key: key}, nil
 }
 
 // raiseDelivered moves the delivered position forward; a position already
