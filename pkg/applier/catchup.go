@@ -285,9 +285,12 @@ func (s Status) Lag() uint64 {
 // Run; the stream, the flusher, and the buffer are used from Run's goroutine
 // alone, and Status, Work, and Pause are safe to call from any other.
 type Catchup struct {
-	stream    *decode.Stream
-	flusher   *Flusher
+	stream  *decode.Stream
+	flusher *Flusher
+	// positions judges a plain table's keys, leaves a partition tree's;
+	// exactly one is set.
 	positions PositionSource
+	leaves    TreePositionSource
 	buffer    *Buffer
 	opts      CatchupOptions
 	// flushes is the flush gate: its one token is held by the cycle while
@@ -313,17 +316,43 @@ type Catchup struct {
 
 // NewCatchup prepares a catch-up that reads stream, judges keys against
 // positions, and flushes through flusher. It refuses options that cannot
-// bound a cycle.
+// bound a cycle, and a flusher for a partition tree, whose changes are
+// judged leaf by leaf (NewTreeCatchup).
 func NewCatchup(stream *decode.Stream, flusher *Flusher, positions PositionSource, opts CatchupOptions) (*Catchup, error) {
-	if stream == nil {
-		return nil, fmt.Errorf("%w (ST-4): catch-up requires an open stream", ErrInvariantViolation)
-	}
-	if flusher == nil {
-		return nil, fmt.Errorf("%w (ST-6): catch-up requires a flusher", ErrInvariantViolation)
+	if err := requireStreamAndFlusher(stream, flusher); err != nil {
+		return nil, err
 	}
 	if positions == nil {
 		return nil, fmt.Errorf("%w (CO-4): catch-up requires the copier's position", ErrInvariantViolation)
 	}
+	// INV: CO-4 — one position cannot judge a tree's keys, which its leaves
+	// copy one at a time.
+	if flusher.target.Tree() {
+		return nil, fmt.Errorf("%w (CO-4): catch-up on the partition tree %s.%s requires its leaves' positions, not one", ErrInvariantViolation, flusher.target.Schema(), flusher.target.Table())
+	}
+	c, err := newCatchup(stream, flusher, opts)
+	if err != nil {
+		return nil, err
+	}
+	c.positions = positions
+	return c, nil
+}
+
+// requireStreamAndFlusher refuses a catch-up without an open stream or a
+// flusher.
+func requireStreamAndFlusher(stream *decode.Stream, flusher *Flusher) error {
+	if stream == nil {
+		return fmt.Errorf("%w (ST-4): catch-up requires an open stream", ErrInvariantViolation)
+	}
+	if flusher == nil {
+		return fmt.Errorf("%w (ST-6): catch-up requires a flusher", ErrInvariantViolation)
+	}
+	return nil
+}
+
+// newCatchup is the catch-up both constructors share, before the source of
+// the copy's position is set.
+func newCatchup(stream *decode.Stream, flusher *Flusher, opts CatchupOptions) (*Catchup, error) {
 	opts = opts.withDefaults()
 	if err := opts.validate(); err != nil {
 		return nil, err
@@ -333,14 +362,13 @@ func NewCatchup(stream *decode.Stream, flusher *Flusher, positions PositionSourc
 		return nil, err
 	}
 	return &Catchup{
-		stream:    stream,
-		flusher:   flusher,
-		positions: positions,
-		buffer:    NewBuffer(),
-		opts:      opts,
-		flushes:   newFlushGate(),
-		slotLag:   slotLag,
-		status:    Status{Delivered: stream.Delivered(), Confirmed: stream.Confirmed()},
+		stream:  stream,
+		flusher: flusher,
+		buffer:  NewBuffer(),
+		opts:    opts,
+		flushes: newFlushGate(),
+		slotLag: slotLag,
+		status:  Status{Delivered: stream.Delivered(), Confirmed: stream.Confirmed()},
 	}, nil
 }
 
@@ -525,12 +553,14 @@ func (c *Catchup) apply(ctx context.Context, pool *pgxpool.Pool) (cycleOutcome, 
 	if err != nil {
 		return cycleOutcome{}, err
 	}
-	pos := c.positions.Position()
-	batch := c.buffer.Drain(pos, snap)
+	batch, landed, err := c.drain(snap)
+	if err != nil {
+		return cycleOutcome{}, err
+	}
 	result, err := c.flusher.Flush(ctx, pool, batch)
 	outcome := cycleOutcome{batch: batch, result: result}
 	switch {
-	case errors.Is(err, ErrBatchDeferred) && copyLanded(pos):
+	case errors.Is(err, ErrBatchDeferred) && landed:
 		// INV: CO-6 — with every key landed and nothing in flight, the
 		// shadow plus this batch is the source; a constraint that still
 		// refuses it is one the source does not have.
@@ -623,6 +653,22 @@ func (c *Catchup) checkSlot(ctx context.Context, pool *pgxpool.Pool) error {
 		return fmt.Errorf("catch-up on %s.%s: %w", c.flusher.target.Schema(), c.flusher.target.Table(), err)
 	}
 	return nil
+}
+
+// drain reads the copy's position and drains the buffer against it: a plain
+// table's one position, or every leaf's for a partition tree. It also
+// reports whether that reading has every key landed and nothing in flight.
+func (c *Catchup) drain(snap Snapshot) (Batch, bool, error) {
+	if c.leaves == nil {
+		pos := c.positions.Position()
+		return c.buffer.Drain(pos, snap), copyLanded(pos), nil
+	}
+	leaves := c.leaves.LeafPositions()
+	batch, err := c.buffer.DrainTree(leaves, snap)
+	if err != nil {
+		return Batch{}, false, fmt.Errorf("catch-up on %s.%s: %w", c.flusher.target.Schema(), c.flusher.target.Table(), err)
+	}
+	return batch, treeLanded(leaves), nil
 }
 
 // copyLanded reports a copier position with every key landed and nothing
