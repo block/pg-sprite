@@ -230,9 +230,6 @@ func ensureAttachNotNulls(ctx context.Context, pool *pgxpool.Pool, tx briefTx, t
 		if err != nil {
 			return nil, fmt.Errorf("make column %q of %s NOT NULL: %w", column, table.qualified(), err)
 		}
-		if col.rowType && !col.notNull {
-			return nil, fmt.Errorf("make column %q of %s NOT NULL: %w", column, table.qualified(), errAttachColumnRowType)
-		}
 		read[i] = col
 	}
 	results := make([]attachConstraintResult, 0, len(columns))
@@ -375,27 +372,35 @@ type attachColumn struct {
 	rowType bool
 }
 
-// readAttachColumn reads the column. A column the table lacks, and a NOT
-// VALID not-null constraint, are refused.
+// readAttachColumn reads the column in a brief transaction of its own
+// (checkAttachColumn).
 func readAttachColumn(ctx context.Context, tx briefTx, table attachTable, column string) (attachColumn, error) {
 	var c attachColumn
-	var found bool
 	err := tx.read(ctx, "read column "+column+" of "+table.qualified(), func(ctx context.Context, q querier) error {
-		err := q.QueryRow(ctx, attachColumnSQL, table.oid, column).Scan(&c.notNull, &c.notValid, &c.printed, &c.rowType)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		}
-		found = err == nil
+		var err error
+		c, err = checkAttachColumn(ctx, q, table, column)
 		return err
 	})
-	if err != nil {
-		return attachColumn{}, err
-	}
-	if !found {
+	return c, err
+}
+
+// checkAttachColumn reads the column the parent declares NOT NULL. A column
+// the table lacks, a NOT VALID not-null constraint, and a nullable column of
+// a composite type are refused.
+func checkAttachColumn(ctx context.Context, q querier, table attachTable, column string) (attachColumn, error) {
+	var c attachColumn
+	err := q.QueryRow(ctx, attachColumnSQL, table.oid, column).Scan(&c.notNull, &c.notValid, &c.printed, &c.rowType)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return attachColumn{}, fmt.Errorf("%w: %s has no column %q", errAttachColumnMissing, table.qualified(), column)
+	}
+	if err != nil {
+		return attachColumn{}, fmt.Errorf("read column %q of %s: %w", column, table.qualified(), err)
 	}
 	if c.notValid {
 		return attachColumn{}, fmt.Errorf("%w: column %q of %s", errAttachNotNullNotValid, column, table.qualified())
+	}
+	if c.rowType && !c.notNull {
+		return attachColumn{}, fmt.Errorf("%w: column %q of %s", errAttachColumnRowType, column, table.qualified())
 	}
 	return c, nil
 }

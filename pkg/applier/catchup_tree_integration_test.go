@@ -155,7 +155,9 @@ func TestTreeCatchupConvergesEveryLeafWhileTheLeavesAreCopiedInTurn(t *testing.T
 		assert.NoError(t, slot.Close(ctx))
 		assert.NoError(t, decode.DropSlot(ctx, f.cfg, f.pool, slot.Name()))
 	})
-	stream, err := decode.OpenStream(t.Context(), f.cfg, f.pool, target, slot.ConsistentPoint())
+	runLeaves, err := decode.ReadTreeLeaves(t.Context(), f.pool, target)
+	require.NoError(t, err)
+	stream, err := decode.OpenTreeStream(t.Context(), f.cfg, f.pool, runLeaves, slot.ConsistentPoint())
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, stream.Close(context.WithoutCancel(t.Context()))) })
 
