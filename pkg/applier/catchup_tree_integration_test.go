@@ -237,6 +237,7 @@ func TestTreeCatchupConvergesEveryLeafWhileTheLeavesAreCopiedInTurn(t *testing.T
 // changes keep arriving in every leaf while each is copied.
 type treeWriter struct {
 	quit chan struct{}
+	once sync.Once
 	wg   sync.WaitGroup
 	err  error
 }
@@ -259,14 +260,22 @@ func startTreeWriter(t *testing.T, f treeFixture) *treeWriter {
 			}
 		}
 	})
+	t.Cleanup(w.halt)
 	return w
 }
 
+// stop halts the writer and requires that none of its updates failed.
 func (w *treeWriter) stop(t *testing.T) {
 	t.Helper()
-	close(w.quit)
-	w.wg.Wait()
+	w.halt()
 	require.NoError(t, w.err)
+}
+
+// halt stops the writer and waits for it, once, so a test that fails
+// before stop does not leave it running until the test's context ends.
+func (w *treeWriter) halt() {
+	w.once.Do(func() { close(w.quit) })
+	w.wg.Wait()
 }
 
 // awaitTreeConfirmed waits for the catch-up to confirm past the server's
