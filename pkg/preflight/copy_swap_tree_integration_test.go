@@ -2,6 +2,7 @@ package preflight_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -178,4 +179,43 @@ func TestCheckCopySwapTreeRefusesWhatIsNotARoot(t *testing.T) {
 
 	_, err = f.checkTree(t, "orders", unlimitedDisk)
 	assert.ErrorIs(t, err, preflight.ErrNotPartitionTree)
+}
+
+// The tree check run by an engine role that is not the table's owner: it
+// admits a tree the owner owns throughout, comparing each partition's owner
+// to the root's and not to the connected role; it asks for replication
+// access when the run decodes WAL, which the engine role lacks; and it
+// refuses a statistics object on the root that the owner owns but cannot
+// rename, since it holds no CREATE on that object's schema.
+func TestCheckCopySwapTreeAsAnEngineRole(t *testing.T) {
+	f := newStatisticsFixture(t)
+	f.grant(t, fmt.Sprintf(`
+		CREATE TABLE %[1]s.events (
+		    id  bigint PRIMARY KEY,
+		    qty integer NOT NULL,
+		    sku text NOT NULL
+		) PARTITION BY RANGE (id);
+		CREATE TABLE %[1]s.events_low PARTITION OF %[1]s.events
+		    FOR VALUES FROM (0) TO (1000);
+		ALTER TABLE %[1]s.events OWNER TO %[2]s;
+		ALTER TABLE %[1]s.events_low OWNER TO %[2]s`,
+		f.schema, pgx.Identifier{f.owner}.Sanitize()))
+	check := func(env preflight.CopySwapEnvironment) error {
+		env.FreeDiskBytes = testutil.UnlimitedDisk
+		_, err := preflight.CheckCopySwapTree(t.Context(), f.engine, f.schema, "events", env)
+		return err
+	}
+	require.NoError(t, check(preflight.CopySwapEnvironment{}), "the owner owns the whole tree")
+
+	var privErr *preflight.PrivilegeError
+	require.ErrorAs(t, check(preflight.CopySwapEnvironment{LogicalDecoding: true}), &privErr,
+		"a run that decodes WAL needs replication access")
+
+	other := testutil.NewSchema(t, f.admin)
+	f.grant(t, fmt.Sprintf(`
+		CREATE STATISTICS %[1]s.events_stat (ndistinct) ON qty, sku FROM %[2]s.events;
+		ALTER STATISTICS %[1]s.events_stat OWNER TO %[3]s`,
+		other, f.schema, pgx.Identifier{f.owner}.Sanitize()))
+	require.ErrorAs(t, check(preflight.CopySwapEnvironment{}), &privErr,
+		"the owner cannot create in the statistics object's schema")
 }

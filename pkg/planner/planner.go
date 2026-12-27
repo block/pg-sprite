@@ -156,7 +156,8 @@ const (
 	// ReasonVolatileDefault: ADD COLUMN whose default PostgreSQL computes
 	// for every row, rewriting the table — proven by the server, or assumed
 	// (Unverified) when the default is not a constant and nothing proved
-	// it.
+	// it, or when the proof would not evaluate the default because it can
+	// read data (statement.AddColumnDefaultNotProbed).
 	ReasonVolatileDefault Reason = "volatile-default"
 	// ReasonGeneratedStored: adding a stored generated column computes
 	// every row — a full rewrite.
@@ -369,6 +370,21 @@ const (
 	// attach finished on it; running the same statement again resumes from
 	// it.
 	ExecutionOnlineCreatePartition Execution = "online-create-partition"
+	// ExecutionPartitionedRetype: the one step is an ALTER TABLE whose every
+	// subcommand is an ALTER COLUMN TYPE on a partitioned table, retyping
+	// columns a plain or unique partitioned index reads, and it runs as the
+	// online partitioned retype, not as the statement: a copy of each
+	// partition's index is built concurrently while writes continue, then
+	// one brief transaction that builds no index retypes the columns and
+	// attaches the copies in place of the partitioned indexes, under their
+	// names. The statement must not be run as written, which would rebuild
+	// every partition's index under ACCESS EXCLUSIVE on the whole tree. A
+	// run that stops before its swap commits leaves the column and the
+	// indexes as they were, and the copies it built; running the same
+	// statement again reuses them. A swap whose COMMIT or table lock was
+	// lost has an unknown outcome, which the caller establishes from the
+	// catalog before running the statement again.
+	ExecutionPartitionedRetype Execution = "partitioned-retype"
 )
 
 // Executions returns the closed set of Execution values. It is part of the
@@ -376,7 +392,7 @@ const (
 // format_version bump, and a consumer that meets an unrecognized value must
 // treat the sequence as unknown and refuse to run it.
 func Executions() []Execution {
-	return []Execution{ExecutionAutocommit, ExecutionPartitionedIndexBuild, ExecutionBlockingIndexDrop, ExecutionPartitionedKeyBuild, ExecutionPartitionedForeignKeyBuild, ExecutionOnlineAttach, ExecutionOnlineCreatePartition, ExecutionUnfinishedPartitionedIndexDrop}
+	return []Execution{ExecutionAutocommit, ExecutionPartitionedIndexBuild, ExecutionBlockingIndexDrop, ExecutionPartitionedKeyBuild, ExecutionPartitionedForeignKeyBuild, ExecutionOnlineAttach, ExecutionOnlineCreatePartition, ExecutionUnfinishedPartitionedIndexDrop, ExecutionPartitionedRetype}
 }
 
 // Decision is the classification of one operation.
@@ -1989,6 +2005,12 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 			d.Route, d.Reason, d.ConstrainedType = RouteCopyAndSwap, ReasonTypeRewrite, spelledType(op)
 		case addColumnProof(op, facts) == statement.AddColumnUnproven:
 			d.Route, d.Reason, d.Unverified, d.ProbeLocked = RouteCopyAndSwap, unprovenRewriteReason(op), true, true
+		case addColumnProof(op, facts) == statement.AddColumnDefaultNotProbed:
+			// The type alone adds in place, and the default, which can read
+			// data, was never evaluated, so whether it is computed for every
+			// row is unknown, however it is written. Planning again proves
+			// nothing more.
+			d.Route, d.Reason, d.Unverified = RouteCopyAndSwap, ReasonVolatileDefault, true
 		case op.Default == statement.DefaultExpression && !addsInPlace(addColumnProof(op, facts)):
 			// No proof was run, as in an offline lint: the default may be
 			// computed for every row.

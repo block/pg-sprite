@@ -110,7 +110,15 @@ drops by name, and a name alone can never prove which entry it will hit
    touches nothing. That is what a hidden in-flight build looks like from here: it holds
    the lock, so the proof cannot be taken, so nothing is dropped. A table renamed, dropped,
    or moved to another schema since the observation fails closed as
-   `ErrTargetIdentityChanged`.
+   `ErrTargetIdentityChanged`. A proof that stops before its rename commits — on its
+   own refusal or on the caller's cancel — rolls its transaction back detached from that
+   cancel and within five seconds (`sessionCleanupTimeout`); a rollback that cannot
+   finish in that time closes its session instead of returning it to the pool. Those five
+   seconds bound how long the recovery waits, not how long the server holds the proof's
+   `SHARE UPDATE EXCLUSIVE` lock: a server that never hears the session close keeps it.
+   So the proof's transaction also sets `idle_in_transaction_session_timeout` to five
+   seconds, and the server ends a session left idle in it that long, which aborts the
+   transaction and releases the lock even while the network is still down.
 2. The rename commits, and every invalid index on the table whose name is *exactly* its
    own quarantine name is dropped with `DROP INDEX CONCURRENTLY`, each re-verified by OID
    immediately before and after. The quarantine name can belong to nothing but the entry
@@ -130,6 +138,27 @@ quarantined entries still finishes within the budget the caller gave it — or r
 `*BudgetError` when what remains is too little to start the next statement. In caller-owned
 mode the caller's cancellation bounds the statements, as for the build; the lock waits keep
 their five-second bound in either mode.
+
+When the caller's context ends while a `DROP INDEX CONCURRENTLY` runs, the client gives up at
+once, but the server stops the statement only when a cancel request reaches it. So before
+it returns, the recovery cancels that drop's backend itself — by its pid, and only while
+that backend still runs this drop — waits until `pg_stat_activity` shows it stopped, and
+reads the entry back by OID, on its own session, detached from the ended context and capped
+at five seconds (`sessionCleanupTimeout`). A recovery stopped mid-drop therefore returns at
+most five seconds after the stop, in caller-owned mode too, and leaves no drop running.
+The drop's own session, cut off mid-statement, is closed at once rather than reset and
+returned to the pool, so its cleanup waits on no network round trip and adds nothing to
+that bound.
+
+An entry still there is named in the error as the catalog names it, with the
+`DROP INDEX CONCURRENTLY` that removes it, and the error still matches the stop
+(`cancelled-by-caller`). An entry the drop removed before the cancel reached it is
+reported dropped, and the recovery still returns the stop, without starting its next step.
+When the drop's backend cannot be shown stopped, or the entry read back, within the five
+seconds, the error says the entry was not shown removed and that its drop may still be
+running. Every caller of the recovery gets this: `RebuildAbandonedIndex`,
+`DropAbandonedIndex`, a concurrent build step's own recovery of its debris (the online
+attach, the partitioned key and index builds), and a partitioned unique build's unwind.
 
 `executor.DropAbandonedIndex` takes the same statement and budget and performs steps 1
 and 2 — the same proof, quarantine, and drops — but stops before step 3. Its report
@@ -337,6 +366,19 @@ invalid index, and a unique build first removes its `ON ONLY` indexes that no pa
 index is attached to. One it kept or could not remove is named in the error with the plain
 `DROP INDEX` that finishes the rollback above
 ([a stopped unique build](partitioned-index-build-design.md#a-stopped-unique-build)).
+The online attach does the same for the index it builds on a table to attach that is itself
+partitioned ([in an online attach](partitioned-index-build-design.md#in-an-online-attach)).
+A build whose table lock was lost (`invariant-violation`, matching `dbconn.ErrTableLockLost`)
+drops nothing at all, a unique build's data-fault unwind included; its error, a
+`*PartitionedIndexLockLostError`, lists in `Leftovers` each invalid index the build left,
+its unattached `ON ONLY` indexes and the failed partition build's own, with the exact
+`DROP INDEX` (or `DROP INDEX CONCURRENTLY` for a partition's index) in `Drop`. The
+`--json` verdict carries the same list in `partitioned_index_lock_lost.remaining`, each
+entry with `index`, `table`, `drop`, and `partitioned: true` for an `ON ONLY` index. A
+`DROP INDEX` on an `ON ONLY` index also drops the partition indexes attached under it, so
+backing out discards the partitions already built, and a rerun keeps them. Find what
+ended the lock session first, then finish the build by rerunning it or back out with those
+statements.
 
 Rolling back leaves two kinds of partition index behind, since neither is attached to the
 parent's: a partition index the killed build had built under its derived name but not yet

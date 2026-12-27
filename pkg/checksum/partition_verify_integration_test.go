@@ -141,6 +141,7 @@ func TestVerifierFindsAndRepairsADifferenceInOneLeaf(t *testing.T) {
 	_, err := f.checkLeaf(t, target, lock, "events_high_a", checksum.DivergenceAbort)
 	var divergence *checksum.DivergenceError
 	require.ErrorAs(t, err, &divergence)
+	assert.ErrorContains(t, err, "partition events_high_a", "the refusal names the leaf whose pass found it")
 	require.Len(t, divergence.Report.Mismatches, 1)
 	chunk := divergence.Report.Mismatches[0].Chunk
 	assert.True(t, chunk.Lower() <= 1250 && 1250 <= chunk.Upper(), "the mismatch [%d, %d] holds key 1250", chunk.Lower(), chunk.Upper())
@@ -184,4 +185,62 @@ func TestVerifierRefusesALeafDetachedFromTheTree(t *testing.T) {
 	var divergence *checksum.DivergenceError
 	assert.False(t, errors.As(err, &divergence), "the refusal is not a finding about the rows")
 	assertNoProofs(t, outcome)
+}
+
+// A shadow that is another leaf of the source tree is no shadow: a repair
+// would delete and recopy live rows of that leaf. Pairing events_low with
+// events_high_a, whose rows all differ from it, under the repair policy is
+// refused in the pass's first guarded transaction, before any read, and
+// both leaves keep every row they held.
+func TestVerifierRefusesAShadowLeafOfTheSourceTree(t *testing.T) {
+	f := newVerifierFixture(t)
+	target, lock := f.prepareTree(t)
+	before := f.leafSums(t)
+
+	v, err := checksum.NewVerifier(target, f.pair(t, "events_low", "events_high_a"), lock, checksum.Options{Chunker: leafChunkRows})
+	require.NoError(t, err)
+	outcome, err := v.Check(t.Context(), f.pool, copier.NewWatermark(math.MaxInt64), checksum.DivergenceRepair)
+	require.ErrorIs(t, err, checksum.ErrInvariantViolation)
+	assert.ErrorContains(t, err, "is a partition of the tree rooted at")
+	assert.Empty(t, outcome.Repairs)
+	assertNoProofs(t, outcome)
+	assert.Equal(t, before, f.leafSums(t), "no row of the source tree changed")
+}
+
+// leafSums reads each leaf of the events tree's row count and key sum.
+func (f verifierFixture) leafSums(t *testing.T) map[string][2]int64 {
+	t.Helper()
+	sums := map[string][2]int64{}
+	for _, leaf := range treeLeaves {
+		var rows, keys int64
+		require.NoError(t, f.pool.QueryRow(t.Context(), "SELECT count(*), coalesce(sum(id), 0) FROM "+pgx.Identifier{f.schema, leaf}.Sanitize()).Scan(&rows, &keys))
+		sums[leaf] = [2]int64{rows, keys}
+	}
+	return sums
+}
+
+// touchEventsLow is the statement that keeps an events_low row changing:
+// %s is the fixture schema and $1 the keys.
+const touchEventsLow = `
+	UPDATE %s.events_low
+	SET note = note || '.'
+	WHERE id = ANY($1::bigint[])`
+
+// A live pass over a leaf pair leaves the keys it could not judge for the
+// swap, as it does for a plain table. If that leaf is detached before the
+// swap compares them, its rows are no longer rows the swap serves: under
+// the swap's lock on both leaves, the compare refuses (ST-6) instead of
+// reading them.
+func TestCompareCarriedRefusesALeafDetachedFromTheTree(t *testing.T) {
+	f := newVerifierFixture(t)
+	target, lock := f.prepareTree(t)
+	pair := f.pair(t, "events_low", "_shadow_events_low")
+	verified := f.leaveForSwap(t, target, pair, lock, touchEventsLow, 7)
+	assert.Equal(t, "events_low", verified.Table())
+
+	f.exec(t, `ALTER TABLE %s.events DETACH PARTITION %s.events_low`)
+	tx := f.stilled(t, pair)
+	_, err := checksum.CompareCarried(t.Context(), tx, target, pair, verified)
+	require.ErrorIs(t, err, checksum.ErrInvariantViolation)
+	assert.ErrorContains(t, err, "(ST-6)")
 }

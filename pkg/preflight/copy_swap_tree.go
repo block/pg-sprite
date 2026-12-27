@@ -18,10 +18,13 @@ var ErrNotPartitionTree = errors.New("not the root of a partition tree")
 // CopySwapTarget they mint, whose Tree reports true. The root is held to
 // every rule a plain table is, judged across its partitions (see
 // gatherCopySwapPartitionFacts), less the one cause that names it a
-// partitioned table, and the disk check sizes the whole tree. A partition,
-// a member of an inheritance tree, and a root with any other cause are
-// refused as CheckCopySwapShape refuses them; a table in no tree is
-// ErrNotPartitionTree.
+// partitioned table, and the disk check sizes the whole tree. The
+// statistics-access check reads the root's own extended statistics: a
+// partition's own statistics object is one the shadow tree does not carry,
+// so the shadow build refuses the tree for it before creating anything.
+// A partition, a member of an inheritance tree, and a root with any other
+// cause are refused as CheckCopySwapShape refuses them; a table in no tree
+// is ErrNotPartitionTree.
 func CheckCopySwapTree(ctx context.Context, pool *pgxpool.Pool, schema, table string, env CopySwapEnvironment) (CopySwapTarget, error) {
 	role, err := CheckPrivileges(ctx, pool, schema, table, Requirement{Tier: TierCopyAndSwap, LogicalDecoding: env.LogicalDecoding})
 	if err != nil {

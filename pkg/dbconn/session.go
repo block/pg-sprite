@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -22,6 +24,60 @@ import (
 func ConnectSession(ctx context.Context, cfg Config) (*pgx.Conn, error) {
 	conn, _, err := connectDedicated(ctx, cfg)
 	return conn, err
+}
+
+// poolSessionConnectTimeout is the connect timeout pgxpool gives a
+// connection whose config names none.
+const poolSessionConnectTimeout = 2 * time.Minute
+
+// ConnectPoolSession opens one dedicated connection outside pool, prepared
+// as pool prepares each connection it opens: pool's connection config, with
+// its role, TLS, startup parameters, and notice handler, then its
+// BeforeConnect and AfterConnect hooks. onNotice receives every notice the
+// server sends the session, after pool's own notice handler, when pool has
+// one. It is for a statement whose notices the caller must read, which a
+// pooled connection hands only to the handler its pool was built with. The
+// caller closes the connection; nothing recycles it.
+func ConnectPoolSession(ctx context.Context, pool *pgxpool.Pool, onNotice pgconn.NoticeHandler) (*pgx.Conn, error) {
+	pc := pool.Config()
+	connConfig, err := poolSessionConfig(ctx, pc, onNotice)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := pgx.ConnectConfig(ctx, connConfig)
+	if err != nil {
+		return nil, fmt.Errorf("connect pool session: %w", err)
+	}
+	if pc.AfterConnect != nil {
+		if err := pc.AfterConnect(ctx, conn); err != nil {
+			return nil, errors.Join(fmt.Errorf("prepare pool session: %w", err), conn.Close(ctx))
+		}
+	}
+	return conn, nil
+}
+
+// poolSessionConfig is the config pc's pool dials a new connection with,
+// once its BeforeConnect hook has run, with onNotice receiving every notice
+// after the config's own handler.
+func poolSessionConfig(ctx context.Context, pc *pgxpool.Config, onNotice pgconn.NoticeHandler) (*pgx.ConnConfig, error) {
+	connConfig := pc.ConnConfig
+	// The pool bounds a connect that names no timeout the same way.
+	if connConfig.ConnectTimeout <= 0 {
+		connConfig.ConnectTimeout = poolSessionConnectTimeout
+	}
+	if pc.BeforeConnect != nil {
+		if err := pc.BeforeConnect(ctx, connConfig); err != nil {
+			return nil, fmt.Errorf("before connect for pool session: %w", err)
+		}
+	}
+	poolNotice := connConfig.OnNotice
+	connConfig.OnNotice = func(c *pgconn.PgConn, n *pgconn.Notice) {
+		if poolNotice != nil {
+			poolNotice(c, n)
+		}
+		onNotice(c, n)
+	}
+	return connConfig, nil
 }
 
 // connectDedicated dials one bare connection from cfg and runs the pool's
