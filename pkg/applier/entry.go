@@ -34,6 +34,12 @@ func (k EntryKind) String() string {
 type Entry struct {
 	Key  int64
 	Kind EntryKind
+	// Partition is, for a partition tree's buffer, the leaf partition the
+	// key's changes were written to (decode.ChangeEvent.Partition); it is
+	// empty for a plain table. Every partition key of a phase-1 tree is its
+	// primary key, so a key belongs to one leaf for as long as the tree is
+	// unchanged, and DrainTree judges the entry against that leaf's copy.
+	Partition string
 	// OldKey is set on an Image whose row moved since the last flush. It is
 	// the key the row started at — the only key whose shadow row can hold
 	// the row's pre-buffer version — however many moves the buffer merged,
