@@ -54,12 +54,20 @@ var ErrAddColumnProbeLocked = errors.New("the probe could not take a lock at onc
 // tells a rewriting type from a rewriting default. The live table is never
 // opened by the probe itself, and needs no privilege.
 //
-// Adding the column still evaluates its default once, and its domain's
-// checks, the way the real ALTER does, and a function either one calls can
-// read any table, the live one included. A column added in place whose
-// type or default resolves to anything a user defined is reported as
-// statement.AddColumnInPlaceRunsUserCode, so that evaluation is never
-// taken as catalog-only. A probe never waits for a lock:
+// Adding a column evaluates its default once, the way the real ALTER
+// does, and the default comes from the statement, which a pull request or
+// a desired schema file may have written. So the default is first stored
+// on the probe table without being evaluated (AddColumnProbe.StoreSQL),
+// and the column is probed as written only when the stored default calls
+// nothing that can read data (see defaultSafeToEvaluateQuery). Otherwise
+// the default is never evaluated: the column's type is probed alone, and
+// the column is reported as statement.AddColumnTypeRewrites when the type
+// rewrites the table and as statement.AddColumnDefaultNotProbed when it
+// does not. A column added in place whose type resolves to anything a user
+// defined, a domain with a default of its own for example, is reported as
+// statement.AddColumnInPlaceRunsUserCode, so evaluating the domain's
+// default and checks is never taken as catalog-only. A probe never waits
+// for a lock:
 // one that cannot be granted at once proves nothing, and the column is
 // reported as statement.AddColumnUnproven. Each probe's savepoint is rolled
 // back as soon as it is read, which releases whatever it locked.
@@ -142,7 +150,7 @@ func AddColumnRewrites(ctx context.Context, pool *pgxpool.Pool, schema, table, s
 			proofs[column] = statement.AddColumnUnproven
 			continue
 		}
-		proofs[column], err = proveAddColumn(ctx, tx, probeTable, column, probe.SQL)
+		proofs[column], err = proveAddColumn(ctx, tx, probeTable, column, probe)
 		if err != nil {
 			return nil, fmt.Errorf("add column %q of %s to the probe table: %w", column, qualifiedName(schema, table), err)
 		}
@@ -162,17 +170,29 @@ const (
 	sqlstateReadOnlySQLTransaction = "25006"
 )
 
-// proveAddColumn reports what the server proves about adding one column:
-// the probe adds it as the statement does, and when that rewrites, a
-// second probe adds the column's type alone to tell which one is the
-// cause. A column added in place that is NOT NULL with no value for the
-// existing rows is reported as statement.AddColumnInPlaceScans, since the
-// server reads the whole table to check it, and one whose type or default
-// evaluates code a user defined as statement.AddColumnInPlaceRunsUserCode,
-// since that code can read any table. A probe that cannot take a
-// lock at once leaves the column unproven.
-func proveAddColumn(ctx context.Context, tx pgx.Tx, probeTable, column, probe string) (statement.AddColumnProof, error) {
-	added, err := probeRewrite(ctx, tx, probeTable, column, func(string) string { return probe })
+// proveAddColumn reports what the server proves about adding one column.
+// The column's default is first stored without being evaluated; a default
+// that is not safe to evaluate is never evaluated, and only the column's
+// type is probed. Otherwise the probe adds the column as the statement
+// does, and when that rewrites, a second probe adds the column's type
+// alone to tell which one is the cause. A column added in place that is
+// NOT NULL with no value for the existing rows is reported as
+// statement.AddColumnInPlaceScans, since the server reads the whole table
+// to check it, and one whose type evaluates code a user defined as
+// statement.AddColumnInPlaceRunsUserCode, since that code can read any
+// table. A probe that cannot take a lock at once leaves the column
+// unproven.
+func proveAddColumn(ctx context.Context, tx pgx.Tx, probeTable, column string, probe statement.AddColumnProbe) (statement.AddColumnProof, error) {
+	stored, err := storeDefault(ctx, tx, probeTable, column, probe.StoreSQL, probe.HasDefault)
+	switch {
+	case errors.Is(err, ErrAddColumnProbeLocked):
+		return statement.AddColumnUnproven, nil
+	case err != nil:
+		return "", fmt.Errorf("store the default of column %q without evaluating it: %w", column, err)
+	case !stored.safeToEvaluate:
+		return proveTypeAlone(ctx, tx, probeTable, column, stored.typeName, probe.HasDefault, statement.AddColumnDefaultNotProbed)
+	}
+	added, err := probeRewrite(ctx, tx, probeTable, column, func(string) string { return probe.SQL })
 	switch {
 	case errors.Is(err, ErrAddColumnProbeLocked):
 		return statement.AddColumnUnproven, nil
@@ -185,13 +205,29 @@ func proveAddColumn(ctx context.Context, tx pgx.Tx, probeTable, column, probe st
 	case !added.rewrites:
 		return statement.AddColumnInPlace, nil
 	}
-	// typeName is format_type's rendering of the type the server resolved
-	// for the column, quoted and qualified as needed for the probe's
-	// search_path, so it names the same type here. A serial or identity
-	// column reads back as its integer type, without the default its
-	// sequence supplies.
+	return proveTypeAlone(ctx, tx, probeTable, column, added.typeName, probe.HasDefault, statement.AddColumnDefaultRewrites)
+}
+
+// proveTypeAlone adds column to the probe table with its type alone, with
+// no default or identity, and reports statement.AddColumnTypeRewrites when
+// that rewrites the table and otherwise when it does not. typeName is
+// format_type's rendering of the type the server resolved for the column,
+// quoted and qualified as needed for the probe's search_path, so it names
+// the same type here. A serial or identity column reads back as its
+// integer type, without the default its sequence supplies. A probe that
+// cannot take a lock at once leaves the column unproven.
+//
+// When the column has a default of its own, hasDefault, the probe adds
+// it with DEFAULT NULL: the column's own default replaces any default its
+// domain declares, so the domain's is never evaluated, and a NULL default
+// leaves the table's storage as the type alone does.
+func proveTypeAlone(ctx context.Context, tx pgx.Tx, probeTable, column, typeName string, hasDefault bool, otherwise statement.AddColumnProof) (statement.AddColumnProof, error) {
 	typeAlone, err := probeRewrite(ctx, tx, probeTable, column, func(probeIdent string) string {
-		return "ALTER TABLE " + probeIdent + " ADD COLUMN " + pgx.Identifier{column}.Sanitize() + " " + added.typeName
+		sql := "ALTER TABLE " + probeIdent + " ADD COLUMN " + pgx.Identifier{column}.Sanitize() + " " + typeName
+		if hasDefault {
+			sql += " DEFAULT NULL"
+		}
+		return sql
 	})
 	switch {
 	case errors.Is(err, ErrAddColumnProbeLocked):
@@ -201,7 +237,7 @@ func proveAddColumn(ctx context.Context, tx pgx.Tx, probeTable, column, probe st
 	case typeAlone.rewrites:
 		return statement.AddColumnTypeRewrites, nil
 	default:
-		return statement.AddColumnDefaultRewrites, nil
+		return otherwise, nil
 	}
 }
 

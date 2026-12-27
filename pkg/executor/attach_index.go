@@ -128,7 +128,7 @@ func ensureAttachIndexes(ctx context.Context, pool *pgxpool.Pool, parentOID uint
 		var res attachIndexResult
 		switch {
 		case pi.contype == "x":
-			err = fmt.Errorf("%w: index %s backs an exclusion constraint", errAttachIndexUnsupported, pi.facts.name)
+			err = attachExclusionRefusal(pi)
 		case pi.contype != "" && table.subPartitioned():
 			res, err = ensureAttachPartitionedKey(ctx, pool, tx, pi, table, paired[i], tableIndexName, b, tracker, runStep)
 		case pi.contype != "":
@@ -318,11 +318,24 @@ func ensureAttachKeyIndex(ctx context.Context, pool *pgxpool.Pool, tx briefTx, p
 }
 
 // attachKeySpec is the key the partitioned key build gives the table for a
-// parent's PRIMARY KEY or UNIQUE constraint, under the parent's name. The
+// parent's PRIMARY KEY or UNIQUE constraint, under the parent's name, read
+// in a brief transaction of its own (readAttachKeySpec).
+func attachKeySpec(ctx context.Context, tx briefTx, pi parentIndex, table partitionNode) (partitionedKeySpec, error) {
+	var spec partitionedKeySpec
+	err := tx.read(ctx, "read the key columns of "+table.qualified(), func(ctx context.Context, q querier) error {
+		var err error
+		spec, err = readAttachKeySpec(ctx, q, pi, table)
+		return err
+	})
+	return spec, err
+}
+
+// readAttachKeySpec is the key the partitioned key build gives the table for
+// a parent's PRIMARY KEY or UNIQUE constraint, under the parent's name. The
 // build gives a plain unique btree index on the key columns and nothing
 // else, so a parent constraint whose index is anything more, or a
 // DEFERRABLE one, is refused before anything is built.
-func attachKeySpec(ctx context.Context, tx briefTx, pi parentIndex, table partitionNode) (partitionedKeySpec, error) {
+func readAttachKeySpec(ctx context.Context, q querier, pi parentIndex, table partitionNode) (partitionedKeySpec, error) {
 	if pi.deferrable {
 		return partitionedKeySpec{}, fmt.Errorf("%w: constraint %s is DEFERRABLE", errAttachIndexUnsupported, pi.constraint)
 	}
@@ -330,19 +343,11 @@ func attachKeySpec(ctx context.Context, tx briefTx, pi parentIndex, table partit
 	if pi.contype == "p" {
 		spec.kind = partitionedPrimaryKey
 	}
-	var want string
-	err := tx.read(ctx, "read the key columns of "+table.qualified(), func(ctx context.Context, q querier) error {
-		columns, err := readLeafKeyColumns(ctx, q, table, spec.columns)
-		if err != nil {
-			return err
-		}
-		want = leafKeyDefinitionKey(columns)
-		return nil
-	})
+	columns, err := readLeafKeyColumns(ctx, q, table, spec.columns)
 	if err != nil {
 		return partitionedKeySpec{}, err
 	}
-	if pi.key != want {
+	if pi.key != leafKeyDefinitionKey(columns) {
 		return partitionedKeySpec{}, fmt.Errorf("%w: the index of constraint %s is not a plain unique btree index on its columns",
 			errAttachIndexUnsupported, pi.constraint)
 	}

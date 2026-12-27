@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -70,5 +71,49 @@ func TestCopyAndSwapCutoverStopsWithinATightenedBudget(t *testing.T) {
 	cp, err := store.Inspect(t.Context(), f.schema, "orders")
 	require.NoError(t, err)
 	assert.Equal(t, checkpoint.PhaseCutover, cp.Phase, "the row stays at cutover for the next run to finish")
+	assert.Equal(t, "integer", f.columnType(t, "orders", "qty"), "nothing was swapped")
+}
+
+// A session that holds SHARE UPDATE EXCLUSIVE on the table through a
+// quiesced run's cutover, as a VACUUM or another schema change would, is
+// not a reader or writer, so the cutover does not wait it out before
+// requesting its lock: each attempt's request queues behind it and the
+// server cancels it at the run's one-second lock_timeout (SQLSTATE
+// 55P03). Once the two attempts are spent the run stops under the same
+// code a reader outlasting the wait gives, budget-lock-exceeded, the code
+// a native step's lock wait reports too, with both attempts in the
+// verdict. Nothing was swapped: the row stays at cutover and the fence
+// stands, so the next run finishes the change once the holder is gone.
+func TestCopyAndSwapCutoverWhoseLockRequestsTimeOutStopsOnTheLockBudget(t *testing.T) {
+	f := newCopySwapFixture(t)
+	f.createOrders(t)
+	holder := newHeldTx()
+	t.Cleanup(func() { holder.release(t) })
+
+	opts := f.options()
+	opts.CopySwap.CutoverLockAttempts = 2
+	opts.CopySwap.LockTimeout = time.Second
+	opts.CopySwap.OnCheckpoint = func(ctx context.Context, cp checkpoint.Checkpoint) error {
+		if cp.Phase == checkpoint.PhaseCutover {
+			holder.open(ctx, f, `LOCK TABLE `+pgx.Identifier{cp.Schema, cp.Table}.Sanitize()+` IN SHARE UPDATE EXCLUSIVE MODE`)
+		}
+		return nil
+	}
+
+	v, err := f.run(t, `ALTER TABLE {schema}.orders ALTER COLUMN qty TYPE bigint`, opts)
+	holder.wait(t)
+
+	exhausted, ok := errors.AsType[*schemachange.LockRetriesExhaustedError](err)
+	require.True(t, ok, "the run stops on its exhausted cutover attempts: %v", err)
+	assert.Equal(t, 2, exhausted.Attempts)
+	pgErr, ok := errors.AsType[*pgconn.PgError](exhausted.Last)
+	require.True(t, ok, "the last attempt ended on the server's answer: %v", exhausted.Last)
+	assert.Equal(t, "55P03", pgErr.Code, "the last attempt's lock request waited out lock_timeout")
+
+	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
+	assert.Equal(t, string(executor.CodeBudgetLockExceeded), v.Code)
+	assert.Equal(t, 2, v.Attempts)
+	assert.True(t, v.WritesBlocked, "the run stopped after its fence went on, and the fence stands for the next run")
+	assert.Equal(t, checkpoint.PhaseCutover, f.inspectRow(t).Phase, "the row stays at cutover for the next run to finish")
 	assert.Equal(t, "integer", f.columnType(t, "orders", "qty"), "nothing was swapped")
 }
