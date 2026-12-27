@@ -55,7 +55,8 @@ func (v *Verifier) begin(ctx context.Context, pool *pgxpool.Pool, options pgx.Tx
 
 // guard prepares the transaction every read and every repair runs in: it
 // bounds it, sets the search_path the copy statement runs under, puts it
-// under the source owner's role, locks both relations by name, and then confirms from
+// under the source owner's role, locks both relations by name, a partition
+// tree's root alone before them, and then confirms from
 // this connection that the lock session's backend still holds the table and
 // that the source and shadow are still the relations the proofs describe.
 // Holding even ACCESS SHARE keeps a DROP or rename from completing until the
@@ -138,22 +139,31 @@ func setVerifySession(ctx context.Context, tx pgx.Tx, owner, searchPath string, 
 	return nil
 }
 
-// holdRelations takes the weakest table lock on the source and the shadow
-// for the rest of the transaction. A name that no longer resolves is a
+// holdRelations takes the weakest table lock on the source and the shadow,
+// and for a partition tree's pair on the root alone first, for the rest of
+// the transaction. A name that no longer resolves is a
 // relation replaced or gone since its proof was minted.
 func (v *Verifier) holdRelations(ctx context.Context, tx pgx.Tx) error {
 	source := pgx.Identifier{v.shadow.Schema(), v.shadow.SourceTable()}.Sanitize()
 	shadow := pgx.Identifier{v.shadow.Schema(), v.shadow.ShadowTable()}.Sanitize()
-	_, err := tx.Exec(ctx, "LOCK TABLE "+source+", "+shadow+" IN ACCESS SHARE MODE")
+	relations := source + ", " + shadow
+	if v.target.Tree() {
+		// INV: LK-1 — the table lock is keyed on the root's name, so the
+		// root is held under that name, alone and before its leaves as
+		// PostgreSQL locks a tree, and no rename can move the name off it
+		// until the pass's transaction ends (confirmPartitionPair).
+		relations = "ONLY " + pgx.Identifier{v.target.Schema(), v.target.Table()}.Sanitize() + ", " + relations
+	}
+	_, err := tx.Exec(ctx, "LOCK TABLE "+relations+" IN ACCESS SHARE MODE")
 	if err == nil {
 		return nil
 	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == sqlstateUndefinedTable {
 		// INV: ST-6
-		return fmt.Errorf("%w (ST-6): %s or its shadow %s no longer exists: %w", ErrInvariantViolation, source, shadow, err)
+		return fmt.Errorf("%w (ST-6): one of %s no longer exists: %w", ErrInvariantViolation, relations, err)
 	}
-	return fmt.Errorf("lock %s and %s for verification: %w", source, shadow, err)
+	return fmt.Errorf("lock %s for verification: %w", relations, err)
 }
 
 // confirmLock asks the server, on the connection about to read, whether the
