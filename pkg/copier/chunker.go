@@ -168,6 +168,19 @@ func NewChunker(target preflight.CopySwapTarget, from Watermark, opts ChunkerOpt
 	return newChunker(target, target.Table(), from, opts)
 }
 
+// NewSourceChunker is NewChunker cutting the keys of shadow's source: the
+// target itself, or for a partition tree the partition the shadow pairs,
+// which holds the rows. A verification pass over one partition cuts that
+// partition's keys, as its copy did. It rejects a zero proof and a nil
+// shadow; that the shadow pairs the target is the caller's to have checked.
+func NewSourceChunker(target preflight.CopySwapTarget, shadow Shadow, from Watermark, opts ChunkerOptions) (*Chunker, error) {
+	// INV: ST-6
+	if shadow == nil {
+		return nil, refuse(CauseShadowMismatch, nil, "chunking a shadow's source requires a built shadow")
+	}
+	return newChunker(target, shadow.SourceTable(), from, opts)
+}
+
 // newChunker is NewChunker reading the boundaries from source, a relation
 // in the target's schema: the copier of a partition tree cuts the
 // partition it copies.
