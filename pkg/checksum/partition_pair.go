@@ -38,26 +38,44 @@ func checkSource(target preflight.CopySwapTarget, shadow copier.Shadow) error {
 }
 
 // confirmPartitionPair refuses to read or repair a partition tree's pair
-// unless, read in the pass's own transaction after both relations are
-// locked and proven by OID, the source is still a leaf partition of the
-// proven tree and the shadow a leaf partition of another tree. A source
-// detached from the tree no longer holds the tree's rows, so a clean read
-// of it vouches for nothing the swap will serve; a shadow that is a
-// partition of the source tree would put a repair's deletes and recopy into
-// live rows.
+// unless, read in the pass's own transaction after the root and both
+// relations are locked and the two proven by OID, the facts the copier
+// confirmed for the pair still hold: the root's proven name names the
+// proven root, the source is a leaf partition of that tree, the shadow is
+// no partition of it but a leaf partition of another tree, and the two are
+// bounded alike at every level. A source detached from the tree no longer
+// holds the tree's rows, so a clean read of it vouches for nothing the swap
+// will serve; a shadow that is a partition of the source tree would put a
+// repair's deletes and recopy into live rows; a shadow leaf bounded
+// otherwise than its source is another leaf's counterpart.
 func (v *Verifier) confirmPartitionPair(ctx context.Context, tx pgx.Tx) error {
-	// INV: ST-6
-	sourceInTree, shadowLeaf, err := chunksql.PartitionPair(ctx, tx, v.target.OID(), v.shadow.SourceOID(), v.shadow.ShadowOID())
+	// INV: ST-6, LK-1
+	p, err := chunksql.PartitionPair(ctx, tx, chunksql.Pair{
+		Root: v.target.OID(), Schema: v.target.Schema(), Table: v.target.Table(),
+		Source: v.shadow.SourceOID(), Shadow: v.shadow.ShadowOID(),
+	})
 	if err != nil {
 		return fmt.Errorf("read the partition pair %s and %s of %s.%s: %w", v.shadow.SourceTable(), v.shadow.ShadowTable(), v.target.Schema(), v.target.Table(), err)
 	}
-	if !sourceInTree {
-		return fmt.Errorf("%w (ST-6): source %s.%s is not a leaf partition of the tree rooted at %s.%s",
-			ErrInvariantViolation, v.shadow.Schema(), v.shadow.SourceTable(), v.target.Schema(), v.target.Table())
-	}
-	if !shadowLeaf {
-		return fmt.Errorf("%w (ST-6): shadow %s.%s is not a leaf partition outside the tree rooted at %s.%s",
-			ErrInvariantViolation, v.shadow.Schema(), v.shadow.ShadowTable(), v.target.Schema(), v.target.Table())
+	if problem := v.pairProblem(p); problem != "" {
+		return fmt.Errorf("%w (ST-6): %s", ErrInvariantViolation, problem)
 	}
 	return nil
+}
+
+// pairProblem names the first fact of p that does not hold, or is empty.
+func (v *Verifier) pairProblem(p chunksql.PairFacts) string {
+	switch {
+	case !p.RootNamed:
+		return fmt.Sprintf("%s.%s is no longer the root the proof was minted for, relation %d", v.target.Schema(), v.target.Table(), v.target.OID())
+	case !p.SourceLeaf:
+		return fmt.Sprintf("source %s.%s is not a leaf partition of the tree rooted at %s.%s", v.shadow.Schema(), v.shadow.SourceTable(), v.target.Schema(), v.target.Table())
+	case p.ShadowInSourceTree:
+		return fmt.Sprintf("shadow %s.%s is a partition of the tree rooted at %s.%s, which it verifies", v.shadow.Schema(), v.shadow.ShadowTable(), v.target.Schema(), v.target.Table())
+	case !p.ShadowLeaf:
+		return fmt.Sprintf("shadow %s.%s is not a leaf partition of another tree", v.shadow.Schema(), v.shadow.ShadowTable())
+	case !p.SameBounds:
+		return fmt.Sprintf("shadow %s.%s is not bounded as source %s.%s is at every level of its tree", v.shadow.Schema(), v.shadow.ShadowTable(), v.shadow.Schema(), v.shadow.SourceTable())
+	}
+	return ""
 }
