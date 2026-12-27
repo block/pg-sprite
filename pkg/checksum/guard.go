@@ -79,7 +79,7 @@ func (v *Verifier) guard(ctx context.Context, tx pgx.Tx) error {
 		return err
 	}
 	if v.target.Tree() {
-		if err := v.confirmPartitionPair(ctx, tx); err != nil {
+		if err := confirmPartitionPair(ctx, tx, v.target, v.shadow); err != nil {
 			return err
 		}
 	}
