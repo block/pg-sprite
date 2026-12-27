@@ -118,6 +118,11 @@ func (b Batch) CompleteFirst() []Entry {
 // instead, held until the stream passes the read (D13). An image whose
 // completion is pending (Buffer.Hold) stays buffered whatever its key's
 // state, until Release lets the completion in or an event drops it.
+//
+// Drain is for a plain table's buffer, whose entries name no partition. A
+// partition tree's leaves are copied one at a time, each to its own
+// position, so its buffer drains through DrainTree; one position would
+// judge every leaf's entries against whichever leaf it was read from.
 func (b *Buffer) Drain(pos copier.Position, snap Snapshot) Batch {
 	return b.drain(func(e *Entry) copier.KeyState { return pos.Classify(e.Key) }, snap)
 }

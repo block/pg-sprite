@@ -40,8 +40,13 @@ func NewTreeCatchup(stream *decode.Stream, flusher *Flusher, leaves TreePosition
 }
 
 // treeLanded reports a tree's copy with every key of every leaf landed and
-// nothing in flight.
+// nothing in flight. A reading that names no leaf proves nothing landed, so
+// a deferred batch is judged again rather than failed as one the source
+// would refuse.
 func treeLanded(leaves LeafPositions) bool {
+	if len(leaves) == 0 {
+		return false
+	}
 	for _, pos := range leaves {
 		if !copyLanded(pos) {
 			return false

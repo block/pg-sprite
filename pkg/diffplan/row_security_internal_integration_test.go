@@ -33,7 +33,7 @@ func TestPlanTableDefinitionReportsATableDroppedAfterItsRowSecurityMatched(t *te
 ALTER TABLE t ENABLE ROW LEVEL SECURITY;`)
 	require.NoError(t, err)
 
-	report, err := planTableDefinition(t.Context(), pool, schema, desired)
+	report, err := planTableDefinition(t.Context(), pool, Request{Schema: schema}, desired)
 	require.ErrorIs(t, err, schemadiff.ErrTableNotFound)
 	assert.ErrorContains(t, err, schema+".t was dropped while its table definition was planned")
 	assert.Empty(t, report.Statements)
@@ -73,7 +73,7 @@ CREATE POLICY readers ON t FOR SELECT USING (owner_id = 7);`)
 				return err
 			}
 
-			report, err := planWithRowSecurity(t.Context(), pool, schema, desired, concurrently)
+			report, err := planWithRowSecurity(t.Context(), pool, Request{Schema: schema}, desired, concurrently)
 			if !tc.differs {
 				require.NoError(t, err)
 				assert.Empty(t, report.Statements)
