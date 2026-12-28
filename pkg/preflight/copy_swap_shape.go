@@ -77,7 +77,9 @@ const (
 	// partitions than the run's ceiling (CopySwapEnvironment.MaxPartitions)
 	// admits. Every leaf takes a copy, a checksum pass, and renames that the
 	// cutover runs under one lock on the whole tree, so the ceiling bounds
-	// how long that lock is held and how many locks it takes.
+	// the leaves' share of that lock and its hold; the swap also locks and
+	// renames each sub-partitioned partition and every partition index,
+	// which the ceiling does not count.
 	CopySwapCausePartitionCount CopySwapRefusalCause = "copy-and-swap-partition-count"
 	// CopySwapCauseUnlogged means the table is UNLOGGED, while the shadow
 	// created by LIKE would be permanent.
@@ -128,13 +130,13 @@ func CopySwapRefusalCauses() []CopySwapRefusalCause {
 		CopySwapCausePartitionForeign,
 		CopySwapCausePartitionSchema,
 		CopySwapCausePartitionOwner,
-		CopySwapCausePartitionCount,
 		CopySwapCauseUnlogged,
 		CopySwapCauseForceRLS,
 		CopySwapCauseDependentViews,
 		CopySwapCausePublicationMember,
 		CopySwapCauseSubscriptionTarget,
 		CopySwapCauseDependents,
+		CopySwapCausePartitionCount,
 		CopySwapCauseLogicalDecodingUnavailable,
 		CopySwapCauseSlotCollision,
 		CopySwapCauseSlotHeadroom,
