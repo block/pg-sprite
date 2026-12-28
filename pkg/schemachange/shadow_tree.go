@@ -18,8 +18,8 @@ import (
 // partition key. The copy, capture, checksum, and swap of a tree pair each
 // source partition with its shadow partition through it. It mirrors the
 // tree as the build read it: a partition attached or detached since is not
-// in it, and the tree check at each checkpoint and under the swap lock is
-// what keeps the proof current.
+// in it, and the tree check under the swap lock is what keeps the proof
+// current.
 type shadowTree struct {
 	schema, root, shadowRoot string
 	rootOID, shadowRootOID   uint32
@@ -42,6 +42,10 @@ type shadowTreePartition struct {
 	// for a leaf.
 	partitionKey         string
 	sourceOID, shadowOID uint32
+	// attachment is the transaction ID that wrote the partition's
+	// pg_inherits row: detaching a partition and attaching it again writes
+	// a new row, so it differs even when the name, parent, and bound match.
+	attachment string
 }
 
 // treePartition is one partition of a tree as read from the catalog.
@@ -50,6 +54,12 @@ type treePartition struct {
 	name, parent string
 	bound        string
 	partitionKey string
+	// namespace and relkind are the partition's schema and pg_class.relkind
+	// as read: in the tree's schema and a plain or partitioned table for
+	// every tree the preflight admitted.
+	namespace, relkind string
+	// attachment is the xmin of the partition's pg_inherits row.
+	attachment string
 }
 
 // buildShadowTree creates, inside the caller's transaction, the shadow of
@@ -156,16 +166,37 @@ func shadowNames(schema string, partitions []treePartition) []string {
 // swap preflight refuses a foreign partition and one in another schema, so
 // another answer means the tree changed since, and the build fails closed.
 func readTreePartitions(ctx context.Context, tx pgx.Tx, schema string, rootOID uint32) ([]treePartition, error) {
+	partitions, err := listTreePartitions(ctx, tx, schema, rootOID)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range partitions {
+		if p.namespace != schema {
+			return nil, fmt.Errorf("%w: partition %s.%s is outside the tree's schema %s", ErrInvariantViolation, p.namespace, p.name, schema)
+		}
+		if p.relkind != "r" && p.relkind != "p" {
+			return nil, fmt.Errorf("%w: partition %s.%s has relkind %q", ErrInvariantViolation, p.namespace, p.name, p.relkind)
+		}
+	}
+	return partitions, nil
+}
+
+// listTreePartitions is readTreePartitions without its refusals: every
+// partition under rootOID as the catalog lists it, wherever it lives and
+// whatever its kind, for a reader that judges the answer itself.
+func listTreePartitions(ctx context.Context, tx pgx.Tx, schema string, rootOID uint32) ([]treePartition, error) {
 	// INV: CO-9 — every catalog name is qualified, so a planted overload in a
 	// searched schema cannot answer this read.
 	rows, err := tx.Query(ctx, `
 		SELECT p.oid, p.relname::pg_catalog.text, pp.relname::pg_catalog.text, pn.nspname::pg_catalog.text,
 		       p.relkind::pg_catalog.text, pg_catalog.pg_get_expr(p.relpartbound, p.oid),
-		       COALESCE(pg_catalog.pg_get_partkeydef(p.oid), '')
+		       COALESCE(pg_catalog.pg_get_partkeydef(p.oid), ''), ih.xmin::pg_catalog.text
 		  FROM pg_catalog.pg_partition_tree($1::pg_catalog.oid::pg_catalog.regclass) t
 		  JOIN pg_catalog.pg_class p ON p.oid OPERATOR(pg_catalog.=) t.relid
 		  JOIN pg_catalog.pg_namespace pn ON pn.oid OPERATOR(pg_catalog.=) p.relnamespace
 		  JOIN pg_catalog.pg_class pp ON pp.oid OPERATOR(pg_catalog.=) t.parentrelid
+		  JOIN pg_catalog.pg_inherits ih ON ih.inhrelid OPERATOR(pg_catalog.=) p.oid
+		   AND ih.inhparent OPERATOR(pg_catalog.=) t.parentrelid
 		 WHERE t.level OPERATOR(pg_catalog.>) 0
 		 ORDER BY t.level, p.relname`, rootOID)
 	if err != nil {
@@ -175,15 +206,8 @@ func readTreePartitions(ctx context.Context, tx pgx.Tx, schema string, rootOID u
 	var partitions []treePartition
 	for rows.Next() {
 		var p treePartition
-		var namespace, relkind string
-		if err := rows.Scan(&p.oid, &p.name, &p.parent, &namespace, &relkind, &p.bound, &p.partitionKey); err != nil {
+		if err := rows.Scan(&p.oid, &p.name, &p.parent, &p.namespace, &p.relkind, &p.bound, &p.partitionKey, &p.attachment); err != nil {
 			return nil, fmt.Errorf("read the partitions of %s: %w", schema, err)
-		}
-		if namespace != schema {
-			return nil, fmt.Errorf("%w: partition %s.%s is outside the tree's schema %s", ErrInvariantViolation, namespace, p.name, schema)
-		}
-		if relkind != "r" && relkind != "p" {
-			return nil, fmt.Errorf("%w: partition %s.%s has relkind %q", ErrInvariantViolation, namespace, p.name, relkind)
 		}
 		partitions = append(partitions, p)
 	}
@@ -380,7 +404,7 @@ func proveShadowTree(ctx context.Context, tx pgx.Tx, schema, root string, rootOI
 		tree.partitions = append(tree.partitions, shadowTreePartition{
 			source: p.name, shadow: s.name, parent: p.parent,
 			bound: p.bound, partitionKey: p.partitionKey,
-			sourceOID: p.oid, shadowOID: s.oid,
+			sourceOID: p.oid, shadowOID: s.oid, attachment: p.attachment,
 		})
 	}
 	if err := requireTreeOwner(ctx, tx, schema, shadowRootOID, owner); err != nil {

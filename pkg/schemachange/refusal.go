@@ -110,6 +110,13 @@ const (
 	// shadow partition's. The swap would put a partition without it in its
 	// place.
 	CauseShadowPartitionLocal RefusalCause = "shadow-partition-local"
+	// CausePartitionTreeDrift means the partition tree being copied is no
+	// longer the tree its shadow tree was built to mirror (ST-6): a partition
+	// was attached, created, detached, or dropped, or one the shadow tree
+	// pairs now has another name, schema, parent, bound, or partition key.
+	// Partition maintenance is DDL, which logical decoding does not carry,
+	// so neither the stream nor the copy sees the rows it moved.
+	CausePartitionTreeDrift RefusalCause = "partition-tree-drift"
 	// CauseCutoverUnverified means the cutover gate was handed no usable
 	// data-equality proof (CO-1): the built-shadow proof or the verified
 	// shadow proof is empty, the two name different relations, the
@@ -369,6 +376,7 @@ func RefusalCauses() []RefusalCause {
 		CauseStatementNewColumn,
 		CauseStatementNewSequence,
 		CauseShadowPartitionLocal,
+		CausePartitionTreeDrift,
 		CauseCutoverUnverified,
 		CauseCutoverUndrained,
 		CauseCutoverUnfenced,
@@ -410,7 +418,8 @@ func (c RefusalCause) Invariant() string {
 	case CauseLockUnproven, CauseLockLost, CauseLockHeldElsewhere, CauseLockUnconfirmed:
 		return "LK-1"
 	case CauseProofEmpty, CauseSourceShape, CauseStatementNewSequence, CauseRelationReplaced,
-		CauseSwapMismatch, CauseCopyShadowMismatch, CauseCopyChunkUnknown, CauseFinishAdmissionStale:
+		CauseSwapMismatch, CauseCopyShadowMismatch, CauseCopyChunkUnknown, CauseFinishAdmissionStale,
+		CausePartitionTreeDrift:
 		return "ST-6"
 	case CauseCopyFrontierBroken:
 		return "CO-4"
@@ -468,7 +477,7 @@ func (c RefusalCause) Class() refusal.Class {
 		CauseNameTaken, CauseOutcomeAmbiguous, CauseCutoverUnfenced, CauseShadowUnrecorded,
 		CauseResumeShadowGone, CauseResumeSourceChanged, CauseResumeSlotForeign, CauseResumePublicationForeign, CauseResumeSlotHeld, CauseResumeSlotBacklog,
 		CauseRestartSwapCommitted, CauseCopyConversionDrift, CauseFinishAdmissionStale,
-		CauseResumeModeMismatch:
+		CauseResumeModeMismatch, CausePartitionTreeDrift:
 		return refusal.ClassEnvironmental
 	case CauseStatementConversion, CauseStatementReadd, CauseStatementNewColumn, CauseStatementNewSequence, CauseShadowPartitionLocal:
 		return refusal.ClassCapabilityBoundary
