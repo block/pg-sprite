@@ -88,7 +88,7 @@ func reproveShadowTree(ctx context.Context, tx pgx.Tx, tree shadowTree, owner st
 func (t shadowTree) sourcePartitions() []treePartition {
 	source := make([]treePartition, len(t.partitions))
 	for i, p := range t.partitions {
-		source[i] = treePartition{oid: p.sourceOID, name: p.source, parent: p.parent, bound: p.bound, partitionKey: p.partitionKey, namespace: t.schema}
+		source[i] = treePartition{oid: p.sourceOID, name: p.source, parent: p.parent, bound: p.bound, partitionKey: p.partitionKey, namespace: t.schema, attachment: p.attachment}
 	}
 	return source
 }

@@ -21,6 +21,14 @@ func TestNewChunkerRejectsEmptyProof(t *testing.T) {
 	assert.EqualError(t, err, "invariant violation: ST-6 (copy-proof-empty): copy-and-swap target proof is empty")
 }
 
+// A source chunker cuts the keys of the relation the shadow names, so a
+// nil shadow is refused before anything reads it.
+func TestNewSourceChunkerRejectsANilShadow(t *testing.T) {
+	_, err := NewSourceChunker(preflight.CopySwapTarget{}, nil, Watermark{}, ChunkerOptions{})
+	require.ErrorIs(t, err, ErrInvariantViolation)
+	assert.Equal(t, CauseShadowMismatch, RefusalCauseOf(err))
+}
+
 func TestChunkerOptionsDefaults(t *testing.T) {
 	opts := ChunkerOptions{}.withDefaults()
 	assert.Equal(t, DefaultTargetChunkTime, opts.TargetChunkTime)

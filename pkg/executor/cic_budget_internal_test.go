@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -228,6 +229,48 @@ func TestBudgetedSessionRestoresBoundsTheStartupPacketNeverCarried(t *testing.T)
 		"the released session must be the one reused, or this proves nothing about it")
 	assert.Equal(t, int64(3000), lockMS, "a reused session must not be left without a lock bound")
 	assert.Equal(t, int64(30000), statementMS, "a reused session must not be left without a statement bound")
+}
+
+// A budgeted session released after its context ended — a recovery drop
+// its caller cancelled — has its network stall just as it would be reset.
+// The release does not wait on that stalled round trip: it returns at once,
+// so it adds nothing to the stopped caller's bound, and the session it
+// closes is never handed out again.
+func TestBudgetedSessionReleasedAfterItsContextEndedIsClosedWithoutWaiting(t *testing.T) {
+	pool, proxy := testutil.StallingPool(t, testutil.StartPostgres(t), 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	conn, release, err := acquireBudgetedSession(ctx, pool, ConcurrentBudget{Overall: time.Minute}, "")
+	require.NoError(t, err)
+	session := conn.Conn()
+	stoppedPID := session.PgConn().PID()
+
+	cancel()
+	proxy.Stall()
+	start := time.Now()
+	released := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		defer close(released)
+		release()
+	})
+	select {
+	case <-released:
+	case <-time.After(2 * sessionCleanupTimeout):
+		// Closing the socket ends a reset that never gives way.
+		_ = session.PgConn().Conn().Close() // the failure below is the one reported
+		wg.Wait()
+		require.FailNow(t, "the release did not return")
+	}
+	elapsed := time.Since(start)
+	proxy.Resume()
+	t.Logf("the release returned after %s", elapsed)
+
+	assert.Less(t, elapsed, time.Second, "the release waits on no round trip once the session's context has ended")
+	assert.True(t, session.IsClosed(), "a session cut off by its context is closed, not reset")
+	next, err := pool.Acquire(t.Context())
+	require.NoError(t, err)
+	defer next.Release()
+	assert.NotEqual(t, stoppedPID, next.Conn().PgConn().PID(), "the closed session is never handed out again")
 }
 
 // A concurrent build resolves its statement's unqualified names under the
