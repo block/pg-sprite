@@ -68,6 +68,9 @@ func TestRefuseCopySwapShapeRaisesEveryEnumeratedCause(t *testing.T) {
 		if _, environment := environmentCauseRaisedBy[cause]; environment {
 			continue
 		}
+		if _, tree := treeCauseRaisedBy[cause]; tree {
+			continue
+		}
 		flip, ok := raisedBy[cause]
 		require.True(t, ok, "cause %s has no fact that raises it", cause)
 		facts := supportedCopySwapShape()
@@ -84,8 +87,8 @@ func TestRefuseCopySwapShapeRaisesEveryEnumeratedCause(t *testing.T) {
 		assert.NotEmpty(t, last.Detail)
 		assert.NotEmpty(t, last.NextStep)
 	}
-	assert.Len(t, raisedBy, len(CopySwapRefusalCauses())-len(environmentCauseRaisedBy),
-		"every case here must be an enumerated cause that is not an environment cause")
+	assert.Len(t, raisedBy, len(CopySwapRefusalCauses())-len(environmentCauseRaisedBy)-len(treeCauseRaisedBy),
+		"every case here must be an enumerated cause that is neither an environment cause nor a tree cause")
 
 	assert.Empty(t, refuseCopySwapShape(supportedCopySwapShape()))
 }
@@ -282,6 +285,7 @@ func TestEveryCopySwapRefusalCauseNamesItsClass(t *testing.T) {
 		CopySwapCausePartitionForeign:           refusal.ClassByDesign,
 		CopySwapCausePartitionSchema:            refusal.ClassCapabilityBoundary,
 		CopySwapCausePartitionOwner:             refusal.ClassEnvironmental,
+		CopySwapCausePartitionCount:             refusal.ClassEnvironmental,
 		CopySwapCauseUnlogged:                   refusal.ClassCapabilityBoundary,
 		CopySwapCauseForceRLS:                   refusal.ClassCapabilityBoundary,
 		CopySwapCauseDependentViews:             refusal.ClassCapabilityBoundary,
