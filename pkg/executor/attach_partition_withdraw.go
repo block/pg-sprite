@@ -31,6 +31,14 @@ const (
 	attachDefaultProofDropped
 )
 
+// prepareRefusal is a refusal refusePrepare returned to a run, which had
+// given the table and the DEFAULT partition nothing when it stopped. It
+// says nothing to a caller: errors.Is and errors.As see the refusal inside.
+type prepareRefusal struct{ err error }
+
+func (r prepareRefusal) Error() string { return r.err.Error() }
+func (r prepareRefusal) Unwrap() error { return r.err }
+
 // withdrawDefaultProof is called with the error that stopped a run whose
 // parent has a DEFAULT partition, and drops that partition's proof when the
 // table is not attached. It returns the run's error, saying what it did
@@ -47,12 +55,13 @@ const (
 // the withdrawal, which locks the DEFAULT partition before it reads, sees
 // each of them either committed or rolled back.
 //
-// The one stop that reads without that lock is the refusal of the write
-// window, which refusePrepare returns before the run adds anything, so no
-// COMMIT of this run's proof can be deciding: a proof the read does not see
-// is a proof no one added, and the refusal returns at once, without waiting
-// behind a reader of the DEFAULT partition. Every other stop, one whose
-// proof COMMIT has an unknown outcome among them, takes the locked path.
+// The one stop that reads without that lock is a refusal refusePrepare
+// returns, the write window's among them, before the run adds anything, so
+// no COMMIT of this run's proof can be deciding: a proof the read does not
+// see is a proof no one added, and the refusal returns at once, without
+// waiting behind a reader of the DEFAULT partition. Every other stop, one
+// whose proof COMMIT has an unknown outcome among them, takes the locked
+// path.
 func (f attachPartitionFlow) withdrawDefaultProof(ctx context.Context, target attachPartitionTarget, cause error) error {
 	proof := target.deflt
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), f.opts.HolderWait+sessionCleanupTimeout)
@@ -61,7 +70,7 @@ func (f attachPartitionFlow) withdrawDefaultProof(ctx context.Context, target at
 	// below; a read that fails also takes the locked path, which reads the
 	// proof again and reports its own failure with the statement that drops
 	// it.
-	if errors.Is(cause, ErrAttachPartitionDefaultWindow) && defaultProofAbsent(cleanupCtx, f, proof) {
+	if errors.As(cause, new(prepareRefusal)) && defaultProofAbsent(cleanupCtx, f, proof) {
 		return cause
 	}
 	withdrawn, err := dropDefaultProofUnlessAttached(cleanupCtx, f, target)

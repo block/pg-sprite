@@ -53,6 +53,10 @@ type DesiredRequest struct {
 	// desired foreign key may reference a table in; see
 	// diffplan.Request.ForeignKeySchemas. Empty admits none.
 	ForeignKeySchemas []string
+	// RefuseForeignKeys refuses a plan that adds a foreign key, with reason
+	// foreign-key-refused, before anything runs; see
+	// diffplan.Request.RefuseForeignKeys. Off, foreign keys plan as usual.
+	RefuseForeignKeys bool
 	// ExpectedFingerprint optionally pins the plan: when set, the plan
 	// derived at execution time must carry exactly this fingerprint
 	// (plan.Report.Fingerprint) or nothing runs. It is how a caller that
@@ -235,7 +239,9 @@ func (r DesiredResult) refused(ref verdict.Refusal, detail string) DesiredResult
 // partition key column the key leaves out, is refused before anything runs
 // ([AdmitPlanPartitionedKeys]), and a plan whose partitioned foreign key
 // build would refuse the referenced table or the partition tree is refused or stopped whole by the build's own catalog
-// checks ([AdmitPlanPartitionedForeignKeys]). An empty plan is executed with
+// checks ([AdmitPlanPartitionedForeignKeys]), and so is a plan whose online
+// partitioned retype would refuse a partition's index it cannot carry across
+// ([AdmitPlanPartitionedRetypes]). An empty plan is executed with
 // nothing to run, unless the table has a copy-and-swap run stopped short of
 // done: its shape may match only because that run swapped it in, so it is
 // refused with cause
@@ -340,7 +346,7 @@ func runDesired(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, opt
 	if err := checkDesiredAcceptBlocking(req, opts); err != nil {
 		return DesiredResult{}, err
 	}
-	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: req.Schema, Desired: req.Desired, ForeignKeySchemas: req.ForeignKeySchemas})
+	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: req.Schema, Desired: req.Desired, ForeignKeySchemas: req.ForeignKeySchemas, RefuseForeignKeys: req.RefuseForeignKeys})
 	if ref, ok := desiredRunRefusal(err); ok {
 		return DesiredResult{}.refused(ref, fmt.Sprintf("%v; nothing was planned or executed", err)), nil
 	}
@@ -425,9 +431,16 @@ func runDesired(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, opt
 	if !admitted {
 		return stopped, nil
 	}
+	stopped, admitted, err = AdmitPlanPartitionedRetypes(ctx, pool, report)
+	if err != nil {
+		return stopped, err
+	}
+	if !admitted {
+		return stopped, nil
+	}
 
 	return executePlan(ctx, pool, report, opts, lock, req.AllowDestructive, req.AcceptBlocking, func(ctx context.Context) (plan.Report, error) {
-		return diffplan.Plan(ctx, pool, diffplan.Request{Schema: req.Schema, Desired: req.Desired, ForeignKeySchemas: req.ForeignKeySchemas})
+		return diffplan.Plan(ctx, pool, diffplan.Request{Schema: req.Schema, Desired: req.Desired, ForeignKeySchemas: req.ForeignKeySchemas, RefuseForeignKeys: req.RefuseForeignKeys})
 	})
 }
 
@@ -1032,6 +1045,9 @@ func statementRefusal(i int, ps plan.Statement) (verdict.Refusal, string) {
 		if err == nil && r.Reason() == verdict.ReasonDeclarativeForeignKey {
 			return r.WithCause(ps.RefusalCause), detail(foreignKeyDropRefusalDetail(ps.RefusalCause))
 		}
+		if err == nil && r.Reason() == verdict.ReasonForeignKeyRefused {
+			return r, detail(foreignKeyRefusedDetail)
+		}
 		if err == nil {
 			if d, ok := firstRefusedDecision(ps.Decisions); ok {
 				if why, specific := refusedDecisionDetail(d); specific {
@@ -1050,6 +1066,12 @@ func statementRefusal(i int, ps plan.Statement) (verdict.Refusal, string) {
 		return planIncoherentRefusal(), detail("carries a disposition this build does not know")
 	}
 }
+
+// foreignKeyRefusedDetail says why desired-state apply does not run a
+// statement that adds a foreign key in a run asked to refuse them, and what
+// to do instead. pg-sprite would run the statement otherwise, so the detail
+// names the project's rule rather than a missing safe path.
+const foreignKeyRefusedDetail = "adds a foreign key, and this run refuses foreign keys. Remove the foreign key from the desired file"
 
 // foreignKeyDropRefusalDetail says why desired-state apply does not run a
 // planned foreign-key drop, and what to do instead, by the kind of drop

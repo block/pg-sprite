@@ -82,8 +82,8 @@ func TestDrainTreeRefusesALeafWithoutAPosition(t *testing.T) {
 }
 
 // A key belongs to one leaf while the tree is unchanged, so a change to a
-// buffered key from another leaf — or a key move from an old key buffered in
-// another leaf — is refused and leaves the buffer as it was: DrainTree would
+// buffered key from another leaf — or a key move from an old key, or onto a
+// new key, buffered in another leaf — is refused and leaves the buffer as it was: DrainTree would
 // otherwise judge the entry against the wrong leaf's copy.
 func TestBufferRefusesAKeyChangingLeaves(t *testing.T) {
 	b := NewBuffer()
@@ -91,8 +91,46 @@ func TestBufferRefusesAKeyChangingLeaves(t *testing.T) {
 
 	require.ErrorIs(t, b.Add(inLeaf(update(20, 1, col("label", "b")), "events_p1")), ErrInvariantViolation)
 	require.ErrorIs(t, b.Add(inLeaf(keyMove(20, 1, 2, col("label", "b")), "events_p1")), ErrInvariantViolation)
+	require.NoError(t, b.Add(inLeaf(del(30, 3), "events_p0")))
+	require.ErrorIs(t, b.Add(inLeaf(keyMove(40, 5, 3, col("label", "c")), "events_p1")), ErrInvariantViolation,
+		"a move onto a key buffered deleted in another leaf, which a move within one leaf may land on")
 
 	assert.Equal(t, map[int64]Entry{
 		1: {Key: 1, Kind: Image, Partition: "events_p0", Columns: []decode.Column{col("label", "a")}, FirstLSN: 10},
+		3: {Key: 3, Kind: DeleteMarker, Partition: "events_p0", FirstLSN: 30},
 	}, snapshot(b))
+}
+
+// An entry the buffer takes back keeps its leaf, so the next DrainTree
+// judges it against the same leaf's copy: a batch Requeue puts back after a
+// deferred flush, and an image Hold puts back with its completion pending.
+func TestRebufferedEntriesKeepTheirLeaf(t *testing.T) {
+	b := NewBuffer()
+	require.NoError(t, b.Add(inLeaf(update(10, 4, col("label", "requeued")), "events_p0")))
+	require.NoError(t, b.Add(inLeaf(keyMove(20, 7, 8, col("label", "held"), marker("blob")), "events_p1")))
+	leaves := LeafPositions{"events_p0": copied(), "events_p1": copied()}
+	batch, err := b.DrainTree(leaves, AllVisible())
+	require.NoError(t, err)
+	require.Len(t, batch.CompleteFirst(), 1)
+	moved := batch.CompleteFirst()[0]
+
+	require.NoError(t, b.Requeue(Batch{Entries: []Entry{entryOf(t, batch, 4), entryOf(t, batch, 7)}}))
+	require.NoError(t, b.Hold([]HeldImage{{Entry: moved, Completed: []decode.Column{col("blob", "read")}, ReadLSN: 500}}))
+	require.Equal(t, 1, b.Release(500))
+
+	assert.Equal(t, "events_p0", entry(t, b, 4).Partition, "requeued")
+	assert.Equal(t, "events_p1", entry(t, b, 7).Partition, "requeued old key")
+	assert.Equal(t, "events_p1", entry(t, b, 8).Partition, "held and released")
+}
+
+// entryOf is the entry under key in batch.
+func entryOf(t *testing.T, batch Batch, key int64) Entry {
+	t.Helper()
+	for _, e := range batch.Entries {
+		if e.Key == key {
+			return e
+		}
+	}
+	require.FailNow(t, "no entry in the batch", "key %d", key)
+	return Entry{}
 }

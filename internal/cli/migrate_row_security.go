@@ -20,6 +20,11 @@ func (c *MigrateCmd) runDesiredRowSecurity(ctx context.Context, out io.Writer, d
 		return errors.New("--accept-blocking does not apply to a file that declares row security; " +
 			"drop a partitioned table's index with a desired file for the table definition alone")
 	}
+	if c.RefuseForeignKeys {
+		if v, refused := migrate.RowSecurityForeignKeyVerdict(desired); refused {
+			return c.emit(out, v)
+		}
+	}
 	b := executor.Budget{LockTimeout: c.LockTimeout, StatementTimeout: c.StatementTimeout}
 	pool, err := dbconn.NewPool(ctx, c.Config())
 	if err != nil {
@@ -63,6 +68,7 @@ func (c *MigrateCmd) runDesiredRowSecurity(ctx context.Context, out io.Writer, d
 			Desired:             desired,
 			ExpectedFingerprint: c.ExpectFingerprint,
 			AllowDestructive:    c.AllowDestructive,
+			RefuseForeignKeys:   c.RefuseForeignKeys,
 		}, opts)
 		stopProgress()
 		return c.finishDesired(out, result, runErr)
@@ -73,7 +79,7 @@ func (c *MigrateCmd) runDesiredRowSecurity(ctx context.Context, out io.Writer, d
 	// The atomic change runs no statement a stopped copy-and-swap run
 	// records, so RunRowSecurity refuses it over a stopped run, read under
 	// the table's lock, before it locks the table.
-	v, runErr := migrate.RunRowSecurity(ctx, pool, migrate.RowSecurityRequest{Schema: c.Schema, Desired: desired}, c.desiredOptions(c.diag()))
+	v, runErr := migrate.RunRowSecurity(ctx, pool, migrate.RowSecurityRequest{Schema: c.Schema, Desired: desired, RefuseForeignKeys: c.RefuseForeignKeys}, c.desiredOptions(c.diag()))
 	if v.Outcome == "" {
 		// The run stopped before it reached the table, with no verdict.
 		return runErr

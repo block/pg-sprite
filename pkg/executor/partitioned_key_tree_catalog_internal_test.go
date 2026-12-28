@@ -11,7 +11,7 @@ import (
 // A read that covered nothing of a relation has no key columns and no
 // missing one; it fails closed rather than return an empty key.
 func TestKeyColumnsReadFailsClosedWhenNothingWasRead(t *testing.T) {
-	_, err := keyColumnsRead{}.of(partitionNode{oid: 1, schema: "app", name: "events"})
+	_, err := columnsRead[leafKeyColumn]{}.of(partitionNode{oid: 1, schema: "app", name: "events"}, columnsForKey)
 
 	require.ErrorIs(t, err, ErrInvariantViolation)
 }
@@ -28,7 +28,7 @@ func TestKeyColumnsReadRefusesAMissingKeyColumn(t *testing.T) {
 
 			read, columns, err := f.readParentKeyColumns(t, []string{"id", "nope"})
 
-			assert.Equal(t, keyColumnsRead{columns: []leafKeyColumn{eventsID}, lacksColumn: true, missing: "nope"}, read)
+			assert.Equal(t, columnsRead[leafKeyColumn]{columns: []leafKeyColumn{eventsID}, lacksColumn: true, missing: "nope"}, read)
 			require.Error(t, err)
 			assert.NotErrorIs(t, err, ErrInvariantViolation, "a missing column is the request's, not a broken invariant")
 			assert.Nil(t, columns)
@@ -41,7 +41,7 @@ func TestKeyColumnsReadRefusesAMissingKeyColumn(t *testing.T) {
 
 			read, columns, err := f.readParentKeyColumns(t, []string{"id", ""})
 
-			assert.Equal(t, keyColumnsRead{columns: []leafKeyColumn{eventsID}, lacksColumn: true, missing: ""}, read)
+			assert.Equal(t, columnsRead[leafKeyColumn]{columns: []leafKeyColumn{eventsID}, lacksColumn: true, missing: ""}, read)
 			require.Error(t, err)
 			assert.Nil(t, columns)
 		})
@@ -56,7 +56,7 @@ func TestKeyColumnsReadRefusesAMissingKeyColumn(t *testing.T) {
 
 			read, columns, err := f.readParentKeyColumns(t, []string{"id", long})
 
-			assert.Equal(t, keyColumnsRead{columns: []leafKeyColumn{eventsID}, lacksColumn: true, missing: long}, read)
+			assert.Equal(t, columnsRead[leafKeyColumn]{columns: []leafKeyColumn{eventsID}, lacksColumn: true, missing: long}, read)
 			require.Error(t, err)
 			assert.NotErrorIs(t, err, ErrInvariantViolation, "a missing column is the request's, not a broken invariant")
 			assert.Nil(t, columns)
@@ -70,7 +70,7 @@ func TestKeyColumnsReadRefusesAMissingKeyColumn(t *testing.T) {
 
 			read, columns, err := f.readParentKeyColumns(t, []string{"id", "nope", strings.Repeat("c", 64)})
 
-			assert.Equal(t, keyColumnsRead{columns: []leafKeyColumn{eventsID}, lacksColumn: true, missing: "nope"}, read)
+			assert.Equal(t, columnsRead[leafKeyColumn]{columns: []leafKeyColumn{eventsID}, lacksColumn: true, missing: "nope"}, read)
 			require.Error(t, err)
 			assert.Nil(t, columns)
 		})
@@ -83,11 +83,11 @@ var eventsID = leafKeyColumn{name: "id", attnum: 1, notNull: true, quoted: "id"}
 
 // readParentKeyColumns reads the named key columns of the events table with
 // the batched read, and returns the read and what of makes of it.
-func (f keyFixture) readParentKeyColumns(t *testing.T, names []string) (keyColumnsRead, []leafKeyColumn, error) {
+func (f keyFixture) readParentKeyColumns(t *testing.T, names []string) (columnsRead[leafKeyColumn], []leafKeyColumn, error) {
 	t.Helper()
 	parent := parentNodeOf(indexTarget{tableOID: f.oid(t, "events"), schema: f.schema, table: "events"})
 	reads, err := readKeyColumnsOf(t.Context(), f.begin(t), []partitionNode{parent}, names)
 	require.NoError(t, err)
-	columns, err := reads[parent.oid].of(parent)
+	columns, err := reads[parent.oid].of(parent, columnsForKey)
 	return reads[parent.oid], columns, err
 }

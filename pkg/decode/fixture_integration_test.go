@@ -32,6 +32,9 @@ type slotFixture struct {
 	pool        *pgxpool.Pool
 	schema      string
 	target      preflight.CopySwapTarget
+	// leaves are the run's leaves for a tree's target, read when the tree
+	// fixture is made; zero for a plain table's.
+	leaves decode.TreeLeaves
 }
 
 // newSlotFixture starts a dedicated server at wal_level = logical — the

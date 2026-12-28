@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/pkg/migrate"
+	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -62,6 +63,7 @@ func TestRunCreatesAPartitionOnline(t *testing.T) {
 			assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
 			assert.Equal(t, schema+".orders", v.Table)
 			assert.Equal(t, sql, v.Statement)
+			assert.Equal(t, &verdict.AttachScans{Table: "skipped", DefaultPartition: "no-default-partition"}, v.AttachScans)
 			assert.Equal(t, "FOR VALUES FROM ('2028-01-01') TO ('2029-01-01')", partitionBoundOf(t, pool, schema, "orders_2028"))
 			// The parent's key and CHECK; no proof CHECK is left.
 			assert.Equal(t, 2, constraintsOn(t, pool, schema, "orders_2028"))
@@ -69,6 +71,7 @@ func TestRunCreatesAPartitionOnline(t *testing.T) {
 			again, err := migrate.Run(t.Context(), pool, parseOne(t, sql), opts)
 			require.NoError(t, err)
 			assert.Equal(t, verdict.OutcomeExecuted, again.Outcome)
+			assert.Nil(t, again.AttachScans, "the rerun finds the partition and runs no ATTACH")
 			assert.Equal(t, 2, constraintsOn(t, pool, schema, "orders_2028"))
 		})
 
@@ -125,6 +128,37 @@ func TestRunCreatesAPartitionOnline(t *testing.T) {
 			assert.Equal(t, 2, constraintsOn(t, pool, schema, "orders_default"), "the parent's key and CHECK, and no proof")
 		})
 
+		// A parent key the attach cannot give the table is known before the
+		// table exists, since the create makes it LIKE the parent: the dry
+		// run's admission and the run refuse it as a capability boundary,
+		// and nothing is created. The DEFERRABLE key checks uniqueness only
+		// at commit, and the key the attach builds is checked at once.
+		t.Run("refuses a parent key the attach cannot give the table", func(t *testing.T) {
+			pool, opts, schema := newSchema(t)
+			_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+				ALTER TABLE %[1]s.orders
+				    ADD CONSTRAINT orders_id_day_total_key UNIQUE (id, day, total) DEFERRABLE`, schema))
+			require.NoError(t, err)
+			sql := fmt.Sprintf(createOrders2028, schema)
+			created, ok, err := statement.CreatedPartition(sql)
+			require.NoError(t, err)
+			require.True(t, ok)
+
+			dry, refused, _, err := migrate.AdmitCreatePartitionCatalog(t.Context(), pool, parseOne(t, sql), parseOne(t, created.AttachSQL), opts)
+			require.NoError(t, err)
+			require.True(t, refused)
+			assert.Equal(t, verdict.OutcomeRefused, dry.Outcome)
+			assert.Equal(t, verdict.ClassCapabilityBoundary, dry.Class)
+
+			v, err := migrate.Run(t.Context(), pool, parseOne(t, sql), opts)
+			require.NoError(t, err)
+			assert.Equal(t, verdict.OutcomeRefused, v.Outcome, v.Detail)
+			assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
+			assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+			assert.Equal(t, dry.Detail, v.Detail, "the dry run and the run refuse alike")
+			assert.False(t, tableExists(t, pool, schema, "orders_2028"), "nothing was created")
+		})
+
 		// With the window accepted for the parent, the create runs beside
 		// the DEFAULT partition: the DEFAULT partition's row outside the
 		// bound stays there, orders_2028 is created and attached, and no
@@ -140,6 +174,7 @@ func TestRunCreatesAPartitionOnline(t *testing.T) {
 			v, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf(createOrders2028, schema)), opts)
 			require.NoError(t, err)
 			assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, v.Detail)
+			assert.Equal(t, &verdict.AttachScans{Table: "skipped", DefaultPartition: "skipped"}, v.AttachScans)
 			assert.Equal(t, "FOR VALUES FROM ('2028-01-01') TO ('2029-01-01')", partitionBoundOf(t, pool, schema, "orders_2028"))
 			assert.Equal(t, 2, constraintsOn(t, pool, schema, "orders_2028"), "the parent's key and CHECK, and no proof")
 			assert.Equal(t, 2, constraintsOn(t, pool, schema, "orders_default"), "the parent's key and CHECK, and no proof")
