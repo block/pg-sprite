@@ -65,24 +65,28 @@ func checkTreeDrift(ctx context.Context, tx pgx.Tx, tree shadowTree) error {
 
 // readTreeAsBuilt lists tree's partitions with the catalog alone on the
 // search_path, as the build recorded them, so a function outside the
-// catalog in a key prints schema-qualified in both, and then puts the
-// caller's search_path back for the rest of tx.
+// catalog in a key prints schema-qualified in both. It reads in a savepoint
+// it rolls back, which undoes its SET LOCAL and leaves the caller's
+// search_path as it was.
 func readTreeAsBuilt(ctx context.Context, tx pgx.Tx, tree shadowTree) ([]treePartition, error) {
-	var callers string
-	if err := tx.QueryRow(ctx, `SELECT pg_catalog.current_setting('search_path')`).Scan(&callers); err != nil {
-		return nil, fmt.Errorf("read the search_path before the partition tree drift check: %w", err)
+	savepoint, err := tx.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("open the partition tree drift check's savepoint: %w", err)
 	}
+	partitions, err := listUnderCatalogPath(ctx, savepoint, tree)
+	if rollbackErr := savepoint.Rollback(ctx); rollbackErr != nil {
+		return nil, fmt.Errorf("roll back the partition tree drift check's savepoint: %w", rollbackErr)
+	}
+	return partitions, err
+}
+
+// listUnderCatalogPath sets the catalog alone as tx's search_path and
+// lists tree's partitions.
+func listUnderCatalogPath(ctx context.Context, tx pgx.Tx, tree shadowTree) ([]treePartition, error) {
 	if _, err := tx.Exec(ctx, dbconn.LocalSearchPath("pg_catalog")); err != nil {
 		return nil, fmt.Errorf("set partition tree drift search_path: %w", err)
 	}
-	partitions, err := listTreePartitions(ctx, tx, tree.schema, tree.rootOID)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('search_path', $1, true)`, callers); err != nil {
-		return nil, fmt.Errorf("restore the search_path after the partition tree drift check: %w", err)
-	}
-	return partitions, nil
+	return listTreePartitions(ctx, tx, tree.schema, tree.rootOID)
 }
 
 // partitionChange describes how a partition the shadow tree pairs now
