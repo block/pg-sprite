@@ -22,8 +22,12 @@ import (
 // the statement left every partition paired with its shadow under the same
 // parent, bound, and key. The proof it returns describes the roots, as
 // BuildShadow's describes a plain table, and pairs each leaf through
-// Leaves. A plain table's proof is preflight.ErrNotPartitionTree.
+// Leaves. An empty proof is refused, CauseProofEmpty, and a plain table's
+// is preflight.ErrNotPartitionTree.
 func BuildShadowTree(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, st statement.Statement, opts Options) (BuiltShadow, error) {
+	if err := checkProof(target); err != nil {
+		return BuiltShadow{}, err
+	}
 	if !target.Tree() {
 		return BuiltShadow{}, fmt.Errorf("%w: %s.%s, whose shadow BuildShadow builds", preflight.ErrNotPartitionTree, target.Schema(), target.Table())
 	}

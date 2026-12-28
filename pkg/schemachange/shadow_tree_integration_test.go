@@ -335,6 +335,24 @@ func TestBuildShadowTreeBuildsATreeInASchemaWithDefaultPrivileges(t *testing.T) 
 	assert.Equal(t, 4, granted, "every shadow partition grants SELECT to the reader")
 }
 
+// Default privileges set after the tree was created grant each new shadow
+// partition what no source partition grants. The build compares every
+// pair's effective grants and refuses the tree, so no shadow partition is
+// left readable by a role its source partition does not admit.
+func TestBuildShadowTreeRefusesDefaultPrivilegesTheSourcePartitionsLack(t *testing.T) {
+	f := newShadowTreeFixture(t)
+	f.exec(t, ordersTree)
+	f.exec(t, `ALTER DEFAULT PRIVILEGES IN SCHEMA %s GRANT SELECT ON TABLES TO `+f.reader)
+	tx := f.begin(t)
+
+	_, err := buildShadowTree(t.Context(), tx, f.schema, "orders", f.owner)
+	s := f.schema
+	requirePartitionLocal(t, err, "partition "+s+".orders_low has grants that differ from its shadow partition's; "+
+		"partition "+s+".orders_mid has grants that differ from its shadow partition's; "+
+		"partition "+s+".orders_mid_eu has grants that differ from its shadow partition's; "+
+		"partition "+s+".orders_rest has grants that differ from its shadow partition's; "+shadowTreeRemedy)
+}
+
 // shadowOIDs lists the tree's shadow partitions.
 func shadowOIDs(tree shadowTree) []uint32 {
 	oids := make([]uint32, len(tree.partitions))

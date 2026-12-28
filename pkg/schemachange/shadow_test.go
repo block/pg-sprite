@@ -20,6 +20,16 @@ func TestCheckProofRefusesTheZeroProof(t *testing.T) {
 	require.Equal(t, CauseProofEmpty, RefusalCauseOf(checkProof(preflight.CopySwapTarget{})))
 }
 
+// Both builders refuse the zero proof as empty before they ask which kind
+// of proof it is, so a zero proof handed to the tree builder is not
+// reported as a plain table's.
+func TestShadowBuildersRefuseTheZeroProofAsEmpty(t *testing.T) {
+	_, err := BuildShadow(t.Context(), nil, nil, preflight.CopySwapTarget{}, statement.Statement{}, Options{})
+	require.Equal(t, CauseProofEmpty, RefusalCauseOf(err), "BuildShadow: %v", err)
+	_, err = BuildShadowTree(t.Context(), nil, nil, preflight.CopySwapTarget{}, statement.Statement{}, Options{})
+	require.Equal(t, CauseProofEmpty, RefusalCauseOf(err), "BuildShadowTree: %v", err)
+}
+
 // PostgreSQL counts timeouts in whole milliseconds and reads zero as
 // disabled: a nonzero value that rounds to zero, or a negative one, would
 // silently remove the bound, so it is refused; zero keeps the default and
