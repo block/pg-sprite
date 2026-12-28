@@ -20,7 +20,10 @@
 // ALWAYS, that refuses every write until the swap, and the fence stays on a
 // stopped run's source until it is resumed or abandoned with
 // DropWriteFence. The quiesced swap refuses if the fence is no longer
-// there as installed. A table under writes is captured instead: the run
+// there as installed. A quiesced partition tree is built as a shadow
+// tree, copied and then verified one leaf pair at a time with each leaf's
+// frontier and verdict in the row's partition progress, gated as a tree,
+// and swapped and dropped whole; a stopped tree run is not resumed yet. A table under writes is captured instead: the run
 // creates the slot with the row that owns it, applies the stream to the
 // shadow beside the copy, catches up to a marker past every change
 // committed so far, verifies live, and drains the stream under the swap's

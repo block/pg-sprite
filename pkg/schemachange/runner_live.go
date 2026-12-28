@@ -135,7 +135,7 @@ func (p landedPosition) Position() copier.Position {
 func (r *Runner) fillLive(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, state *runState, fill liveFill, cap *capture) (CutoverReady, checksum.Report, error) {
 	if state.cp.Phase == checkpoint.PhaseCopying {
 		r.startPhase(progress.OperationCopy)
-		if err := r.runCopy(ctx, pool, lock, fill.copier, state, cap.catchup.Confirmed, checkpoint.PhaseCatchingUp); err != nil {
+		if err := r.runCopy(ctx, pool, lock, copyRun{copier: fill.copier, frontier: &state.cp.Watermark, applied: cap.catchup.Confirmed}, state, checkpoint.PhaseCatchingUp); err != nil {
 			return CutoverReady{}, checksum.Report{}, err
 		}
 	}
@@ -148,7 +148,7 @@ func (r *Runner) fillLive(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.
 			return CutoverReady{}, checksum.Report{}, err
 		}
 	}
-	verified, report, err := r.verifyWith(ctx, lock, target, *state, func(ctx context.Context, verifier *checksum.Verifier) (checksum.Outcome, error) {
+	verified, report, err := r.verifyWith(ctx, lock, target, verifyScope{shadow: state.built, through: state.cp.Watermark}, func(ctx context.Context, verifier *checksum.Verifier) (checksum.Outcome, error) {
 		live := r.opts.Live
 		live.Confirmed = r.liveConfirmed(cap.catchup)
 		// INV: CO-1 — a key still changing when its chunk runs out of

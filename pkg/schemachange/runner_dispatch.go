@@ -179,7 +179,8 @@ func relationBearsName(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.Tab
 	return found, nil
 }
 
-// startFresh builds the shadow, fences the source, and writes the row
+// startFresh builds the shadow — a shadow tree for a tree's root, with
+// one partition progress entry per leaf — fences the source, and writes the row
 // that records the shadow, in PhaseCopying with nothing landed. The fence
 // goes on before the row so that a run stopped at its first save leaves
 // the source fenced, as every later stop does. A relation already under
@@ -191,7 +192,7 @@ func relationBearsName(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.Tab
 // refusal for a shadow nothing records. A row that landed stays, with the
 // shadow and the fence it records, whatever AfterCheckpoint then returns.
 func (r *Runner) startFresh(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, st statement.Statement) (runState, error) {
-	built, err := BuildShadow(ctx, pool, lock, target, st, r.opts.Shadow)
+	built, err := r.buildShadow(ctx, pool, lock, target, st)
 	if errors.Is(err, ErrShadowExists) {
 		// INV: ST-2
 		return runState{}, refuse(CauseShadowUnrecorded, []error{err}, "%s.%s has a relation under its shadow's name and no checkpoint row; the row is the only record of what built it", target.Schema(), target.Table())
@@ -245,6 +246,7 @@ func newRunState(built BuiltShadow, st statement.Statement) (runState, error) {
 			TargetFingerprint: built.TargetFingerprint(),
 			ShadowProof:       proofJSON,
 			Statement:         st.SQL(),
+			PartitionProgress: leafProgress(built),
 		},
 		built: built,
 		proof: built.Proof(),
