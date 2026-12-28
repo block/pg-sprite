@@ -598,18 +598,10 @@ func (r *Runner) swap(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.Tabl
 
 // swapQuiesced fills and swaps the shadow of a quiesced run: the copy, when
 // the row is still in it; the verification pass; the cutover gate; the
-// row saved in PhaseCutover; the swap with nothing to drain.
+// row saved in PhaseCutover; the swap with nothing to drain. A shadow
+// tree is filled and verified one leaf pair at a time (proveQuiescedTree).
 func (r *Runner) swapQuiesced(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, state *runState) (checksum.Report, error) {
-	if state.cp.Phase == checkpoint.PhaseCopying {
-		if err := r.copy(ctx, pool, lock, target, state); err != nil {
-			return checksum.Report{}, err
-		}
-	}
-	verified, report, err := r.verify(ctx, pool, lock, target, *state)
-	if err != nil {
-		return report, err
-	}
-	ready, err := GateCutover(ctx, pool, lock, state.built, verified, r.opts.Shadow)
+	ready, report, err := r.proveQuiesced(ctx, pool, lock, target, state)
 	if err != nil {
 		return report, err
 	}
@@ -631,10 +623,30 @@ func (r *Runner) swapQuiesced(ctx context.Context, pool *pgxpool.Pool, lock *dbc
 	return report, nil
 }
 
+// proveQuiesced carries a quiesced run from the row's phase to the
+// cutover gate's proof: the copy, when the row is still in it, the
+// verification pass, and the gate.
+func (r *Runner) proveQuiesced(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, state *runState) (CutoverReady, checksum.Report, error) {
+	if target.Tree() {
+		return r.proveQuiescedTree(ctx, pool, lock, target, state)
+	}
+	if state.cp.Phase == checkpoint.PhaseCopying {
+		if err := r.copy(ctx, pool, lock, target, state); err != nil {
+			return CutoverReady{}, checksum.Report{}, err
+		}
+	}
+	verified, report, err := r.verify(ctx, pool, lock, target, *state)
+	if err != nil {
+		return CutoverReady{}, report, err
+	}
+	ready, err := GateCutover(ctx, pool, lock, state.built, verified, r.opts.Shadow)
+	return ready, report, err
+}
+
 // verify runs a quiesced run's one verification pass through the row's
 // complete watermark and returns the proof it minted with its report.
 func (r *Runner) verify(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, state runState) (checksum.VerifiedShadow, checksum.Report, error) {
-	return r.verifyWith(ctx, lock, target, state, func(ctx context.Context, verifier *checksum.Verifier) (checksum.Outcome, error) {
+	return r.verifyWith(ctx, lock, target, verifyScope{shadow: state.built, through: state.cp.Watermark}, func(ctx context.Context, verifier *checksum.Verifier) (checksum.Outcome, error) {
 		// INV: CO-3 — the policy is stated: a quiesced run has no writer to
 		// explain a difference, so a difference stops it.
 		return verifier.Check(ctx, pool, state.cp.Watermark, checksum.DivergenceAbort)
@@ -645,16 +657,25 @@ func (r *Runner) verify(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.Ta
 // made with the verifier the run built for it.
 type verifyPass func(ctx context.Context, verifier *checksum.Verifier) (checksum.Outcome, error)
 
-// verifyWith builds the verifier for the row's shadow, runs pass with it,
-// and returns the proof the pass minted with its report. A row that
-// reaches verification short of the complete watermark is refused: the
-// copy saved it, so the copy ended short of the key space.
-func (r *Runner) verifyWith(ctx context.Context, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, state runState, pass verifyPass) (checksum.VerifiedShadow, checksum.Report, error) {
-	if !state.cp.Watermark.Complete() {
+// verifyScope is what one verification pass covers: a shadow and its
+// source — the table's, or one leaf pair of a tree — and the frontier the
+// row records the copy of that pair landed through.
+type verifyScope struct {
+	shadow  copier.Shadow
+	through copier.Watermark
+}
+
+// verifyWith builds the verifier for the scope's shadow, runs pass with
+// it, and returns the proof the pass minted with its report. A scope the
+// row records short of the complete watermark is refused: the copy saved
+// it, so the copy ended short of the key space.
+func (r *Runner) verifyWith(ctx context.Context, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, scope verifyScope, pass verifyPass) (checksum.VerifiedShadow, checksum.Report, error) {
+	schema, table := scope.shadow.Schema(), scope.shadow.SourceTable()
+	if !scope.through.Complete() {
 		// INV: CO-4
-		return checksum.VerifiedShadow{}, checksum.Report{}, fmt.Errorf("%w (CO-4): checkpoint row for %s.%s is in phase %s with a watermark short of the key space", ErrInvariantViolation, state.cp.Schema, state.cp.Table, state.cp.Phase)
+		return checksum.VerifiedShadow{}, checksum.Report{}, fmt.Errorf("%w (CO-4): checkpoint row records the copy of %s.%s with a watermark short of the key space", ErrInvariantViolation, schema, table)
 	}
-	verifier, err := checksum.NewVerifier(target, state.built, lock, r.checksumOptions())
+	verifier, err := checksum.NewVerifier(target, scope.shadow, lock, r.checksumOptions())
 	if err != nil {
 		return checksum.VerifiedShadow{}, checksum.Report{}, err
 	}
@@ -666,7 +687,7 @@ func (r *Runner) verifyWith(ctx context.Context, lock *dbconn.TableLockSession, 
 	verified, minted := outcome.VerifiedShadow()
 	if !minted {
 		// INV: CO-1
-		return checksum.VerifiedShadow{}, outcome.Report, fmt.Errorf("%w (CO-1): a clean pass through the complete watermark of %s.%s minted no verified shadow", ErrInvariantViolation, state.cp.Schema, state.cp.Table)
+		return checksum.VerifiedShadow{}, outcome.Report, fmt.Errorf("%w (CO-1): a clean pass through the complete watermark of %s.%s minted no verified shadow", ErrInvariantViolation, schema, table)
 	}
 	return verified, outcome.Report, nil
 }
