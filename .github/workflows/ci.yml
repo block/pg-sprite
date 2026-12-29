@@ -250,7 +250,7 @@ jobs:
       - name: Run database suites against Supabase PostgreSQL
         run: go test -race -count=1 -timeout=10m ./pkg/schemadiff ./pkg/diffplan ./pkg/migrate
         env:
-          PG_DSN: postgres://postgres:pgsprite_test_only@127.0.0.1:55438/postgres?sslmode=disable
+          PG_DSN: postgres://postgres:pgsprite_test_only@127.0.0.1:55438/postgres?sslmode=disable  # sadscan:disable np.postgres.1 (test-only local credentials)
       - name: Verify Supabase schema and service boundaries
         run: go test -race -count=1 -timeout=5m -v ./integration/supabase
         env:
@@ -258,8 +258,8 @@ jobs:
       - name: Verify pooler session bounds
         run: go test -race -count=1 -timeout=2m ./pkg/dbconn -run TestSupavisorSessionBoundary
         env:
-          SUPABASE_SESSION_URL: postgres://postgres.pgsprite:pgsprite_test_only@127.0.0.1:55440/postgres?sslmode=disable
-          SUPABASE_TRANSACTION_URL: postgres://postgres.pgsprite:pgsprite_test_only@127.0.0.1:55441/postgres?sslmode=disable
+          SUPABASE_SESSION_URL: postgres://postgres.pgsprite:pgsprite_test_only@127.0.0.1:55440/postgres?sslmode=disable  # sadscan:disable np.postgres.1 (test-only local credentials)
+          SUPABASE_TRANSACTION_URL: postgres://postgres.pgsprite:pgsprite_test_only@127.0.0.1:55441/postgres?sslmode=disable  # sadscan:disable np.postgres.1 (test-only local credentials)
       - name: Show service logs on failure
         if: failure()
         run: docker compose -p pgsprite-supabase -f compose/supabase.yml --profile services --profile realtime logs --no-color --tail 100
@@ -288,7 +288,7 @@ jobs:
           go-version-file: go.mod
       # record.cjs needs a modern node; pinned so a runner image change
       # cannot change it.
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: '26'
       - name: Smoke-test the built binary (demo tour, check mode)
