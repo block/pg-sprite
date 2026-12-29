@@ -22,8 +22,12 @@ import (
 // the statement left every partition paired with its shadow under the same
 // parent, bound, and key. The proof it returns describes the roots, as
 // BuildShadow's describes a plain table, and pairs each leaf through
-// Leaves. A plain table's proof is preflight.ErrNotPartitionTree.
+// Leaves. An empty proof is refused, CauseProofEmpty, and a plain table's
+// is preflight.ErrNotPartitionTree.
 func BuildShadowTree(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, st statement.Statement, opts Options) (BuiltShadow, error) {
+	if err := checkProof(target); err != nil {
+		return BuiltShadow{}, err
+	}
 	if !target.Tree() {
 		return BuiltShadow{}, fmt.Errorf("%w: %s.%s, whose shadow BuildShadow builds", preflight.ErrNotPartitionTree, target.Schema(), target.Table())
 	}
@@ -50,7 +54,7 @@ func createShadowFor(ctx context.Context, tx pgx.Tx, target preflight.CopySwapTa
 		oid, err := createShadow(ctx, tx, target, ShadowName(target.Schema(), target.Table()), owner)
 		return oid, shadowTree{}, err
 	}
-	tree, err := buildShadowTree(ctx, tx, target.Schema(), target.Table(), owner)
+	tree, err := buildShadowTree(ctx, tx, target, owner)
 	if err != nil {
 		return 0, shadowTree{}, err
 	}
@@ -88,7 +92,7 @@ func reproveShadowTree(ctx context.Context, tx pgx.Tx, tree shadowTree, owner st
 func (t shadowTree) sourcePartitions() []treePartition {
 	source := make([]treePartition, len(t.partitions))
 	for i, p := range t.partitions {
-		source[i] = treePartition{oid: p.sourceOID, name: p.source, parent: p.parent, bound: p.bound, partitionKey: p.partitionKey, namespace: t.schema}
+		source[i] = treePartition{oid: p.sourceOID, name: p.source, parent: p.parent, bound: p.bound, partitionKey: p.partitionKey, namespace: t.schema, attachment: p.attachment}
 	}
 	return source
 }

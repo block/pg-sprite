@@ -1,7 +1,7 @@
 package schemachange
 
 import (
-	"errors"
+	"slices"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -29,13 +29,29 @@ const catalogSchema = "pg_catalog"
 // server's catalogs is not one: a 23505 on pg_class's or pg_type's name
 // index is another session committing the same name first, which clears
 // once that object is seen, so the run is left to resume, as the native
-// path's rule leaves the same error retryable.
+// path's rule leaves the same error retryable. Every branch of a joined
+// error is read, so a data fault joined behind another server error, such
+// as a capture's lock timeout ahead of the copy's overflow, still counts:
+// the rows fail the same way on a rerun, whatever else stopped this one.
+// It walks err's tree one node at a time, since errors.As stops at the
+// first server error it meets.
 func IsDataFault(err error) bool {
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || len(pgErr.Code) < 2 {
+	switch node := any(err).(type) {
+	case *pgconn.PgError:
+		return isDataFaultError(node)
+	case interface{ Unwrap() []error }:
+		return slices.ContainsFunc(node.Unwrap(), IsDataFault)
+	case interface{ Unwrap() error }:
+		return IsDataFault(node.Unwrap())
+	default:
 		return false
 	}
-	if pgErr.SchemaName == catalogSchema {
+}
+
+// isDataFaultError reports whether one server error is a data fault: its
+// SQLSTATE is in one of the two data classes and it names no catalog.
+func isDataFaultError(pgErr *pgconn.PgError) bool {
+	if len(pgErr.Code) < 2 || pgErr.SchemaName == catalogSchema {
 		return false
 	}
 	switch pgErr.Code[:2] {

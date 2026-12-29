@@ -16,7 +16,8 @@ import (
 // plan that builds an index on a partitioned table, or adds a primary key,
 // unique constraint or foreign key to one as the partitioned key or
 // foreign key build, or drops an unfinished partitioned index build's
-// leftover under the table's lock. Every such build, and that drop, needs
+// leftover under the table's lock, or retypes its columns online. Every
+// such build, that drop, and the retype need
 // Options.Connection, wired to the pool's database, which only a run that
 // reaches the statement would otherwise find out. Prove it here, before any
 // statement runs, so a missing or misdirected connection stops the plan whole
@@ -69,6 +70,8 @@ func firstPartitionedBuild(report plan.Report) (int, string, bool) {
 			return i, "adds a foreign key to a partitioned table", true
 		case planner.ExecutionUnfinishedPartitionedIndexDrop:
 			return i, "drops an unfinished partitioned index build's leftover under the table's lock", true
+		case planner.ExecutionPartitionedRetype:
+			return i, "retypes a column of a partitioned table online", true
 		}
 	}
 	return 0, "", false

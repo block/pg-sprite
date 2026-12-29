@@ -57,7 +57,8 @@ type partitionedParent struct {
 // [CausePartitionParentNotPartitioned], and a plan that would create a
 // partition of a parent with a DEFAULT partition with
 // [CausePartitionParentDefault]. A schema that does not exist returns
-// preflight.ErrSchemaNotFound.
+// preflight.ErrSchemaNotFound, and a server or role that cannot create the
+// scratch copy [ErrPartitionScratchUnavailable].
 func PartitionChanges(ctx context.Context, db *pgxpool.Pool, schema string, desired statement.DesiredPartitions) ([]Change, []Advisory, error) {
 	tx, err := db.Begin(ctx)
 	if err != nil {

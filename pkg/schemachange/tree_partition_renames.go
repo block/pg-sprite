@@ -38,12 +38,19 @@ type partitionIndexRename struct {
 // planTreeRenames reads, in tx, every index on every partition pair of
 // tree and pairs a source partition's index with the shadow partition's
 // index attached to the paired root index, rootIndexes being the root's
-// own index pairing. Every index of a partition the build admitted is
-// attached to a root index, since the build refuses a partition-local one,
-// and the server attaches a child of every root index to every partition;
-// a paired root index with no child on a shadow partition is a tree the
-// build did not make, and an ErrInvariantViolation.
+// own index pairing. It first refuses, CauseShadowPartitionLocal, a source
+// partition that now carries anything of its own, as the build does: an
+// index or statistics object created on a partition since the build has no
+// shadow counterpart and would end with the old tree. So every index left
+// is attached to a root index, and the server attaches a child of every
+// root index to every partition; a paired root index with no child on a
+// shadow partition is a tree the build did not make, and an
+// ErrInvariantViolation.
 func planTreeRenames(ctx context.Context, tx pgx.Tx, tree shadowTree, rootIndexes DependentPairing) (treeRenames, error) {
+	// INV: ST-5
+	if err := refusePartitionLocal(ctx, tx, tree.schema, tree.rootOID); err != nil {
+		return treeRenames{}, err
+	}
 	roots, err := pairRootIndexOIDs(ctx, tx, tree, rootIndexes)
 	if err != nil {
 		return treeRenames{}, err
@@ -134,25 +141,80 @@ func pairRootIndexOIDs(ctx context.Context, tx pgx.Tx, tree shadowTree, rootInde
 
 // confirmNamesFree refuses, CauseNameTaken, a plan whose _old names
 // for a source partition or one of its indexes some relation already
-// wears, before any name moves.
+// wears, or whose index renames a constraint on the same partition
+// already wears, before any name moves. Renaming an index that backs a
+// constraint renames the constraint too, and a partition's constraint
+// names are unique on it.
 func (r treeRenames) confirmNamesFree(ctx context.Context, tx pgx.Tx) error {
 	var wanted []string
+	var constraints []partitionName
 	for _, p := range r.partitions {
 		dependents := make([]string, len(p.indexes))
 		for i, ix := range p.indexes {
 			dependents[i] = ix.source
 		}
 		wanted = append(wanted, oldNames(r.schema, p.source, dependents)...)
+		constraints = append(constraints, p.indexNames(r.schema)...)
 	}
 	taken, err := takenNames(ctx, tx, r.schema, wanted)
 	if err != nil {
 		return err
 	}
+	takenOnPartitions, err := takenConstraintNames(ctx, tx, constraints)
+	if err != nil {
+		return err
+	}
+	taken = append(taken, takenOnPartitions...)
 	// INV: ST-5
 	if len(taken) > 0 {
 		return refuse(CauseNameTaken, nil, "names cutover assigns to the retained partitions in %s are already taken: %s", r.schema, joinNames(taken))
 	}
 	return nil
+}
+
+// partitionName is a name an index on partition relation takes.
+type partitionName struct {
+	relation uint32
+	name     string
+}
+
+// indexNames lists the names p's index renames give: each source index's
+// _old name on the source partition, and each source index's name on the
+// shadow partition whose index takes it.
+func (p partitionRename) indexNames(schema string) []partitionName {
+	var names []partitionName
+	for _, ix := range p.indexes {
+		names = append(names, partitionName{relation: p.sourceOID, name: OldDependentName(schema, p.source, ix.source)})
+		if ix.shadow != "" {
+			names = append(names, partitionName{relation: p.shadowOID, name: ix.source})
+		}
+	}
+	return names
+}
+
+// takenConstraintNames returns, of names, those a constraint on the same
+// relation already wears, as "name on relation oid".
+func takenConstraintNames(ctx context.Context, tx pgx.Tx, names []partitionName) ([]string, error) {
+	relations := make([]uint32, len(names))
+	wanted := make([]string, len(names))
+	for i, n := range names {
+		relations[i], wanted[i] = n.relation, n.name
+	}
+	// INV: CO-9 — pg_catalog-qualified like every catalog read here.
+	rows, err := tx.Query(ctx, `
+		SELECT pg_catalog.concat(k.conname, ' on relation ', k.conrelid)
+		  FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.oid[]), pg_catalog.unnest($2::pg_catalog.text[])) AS w(relation, name)
+		  JOIN pg_catalog.pg_constraint k
+		    ON k.conrelid OPERATOR(pg_catalog.=) w.relation AND k.conname OPERATOR(pg_catalog.=) w.name
+		 ORDER BY 1`, relations, wanted)
+	if err != nil {
+		return nil, fmt.Errorf("check constraint names on the retained partitions: %w", err)
+	}
+	taken, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("check constraint names on the retained partitions: %w", err)
+	}
+	return taken, nil
 }
 
 // apply renames, in tx: every source partition index to its _old name,

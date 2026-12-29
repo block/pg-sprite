@@ -23,7 +23,7 @@ import (
 // discardFormatVersion identifies the discard report's JSON shape. It is
 // bumped whenever a field is added, removed, or changes meaning; a consumer
 // must reject a version it does not know.
-const discardFormatVersion = 1
+const discardFormatVersion = 2
 
 // discardTimeout bounds one discard. Dropping a stopped live run's slot
 // waits for any server process still holding it, such as the walsender of
@@ -105,6 +105,15 @@ type discardReport struct {
 	// this discard dropped it or it was gone already, and the publication
 	// was not dropped.
 	PublicationLeft string `json:"publication_left"`
+	// PublicationRefused names the publication a refused discard would not
+	// drop (cause resume-publication-foreign), for the operator to drop by
+	// hand before discarding again.
+	PublicationRefused string `json:"publication_refused"`
+	// SourceReplaced reports that the run's source had been dropped and a
+	// table made under its name: the discard took the publication the
+	// source's drop emptied with the slot, and the shadow it dropped may
+	// have held the only copy of the old table's rows.
+	SourceReplaced bool `json:"source_replaced"`
 
 	// schema is the table's schema, for the text's shadow name.
 	schema string
@@ -114,14 +123,15 @@ type discardReport struct {
 // dropped.
 func newDiscardReport(table string, outcome discardOutcome, discarded schemachange.Discarded) discardReport {
 	report := discardReport{
-		FormatVersion: discardFormatVersion,
-		Table:         table,
-		Outcome:       outcome,
-		Shadow:        discarded.Shadow,
-		Slot:          discarded.Slot,
-		Publication:   discarded.Publication,
-		WriteFence:    discarded.WriteFence,
-		schema:        discarded.Schema,
+		FormatVersion:  discardFormatVersion,
+		Table:          table,
+		Outcome:        outcome,
+		Shadow:         discarded.Shadow,
+		Slot:           discarded.Slot,
+		Publication:    discarded.Publication,
+		WriteFence:     discarded.WriteFence,
+		SourceReplaced: discarded.SourceReplaced,
+		schema:         discarded.Schema,
 	}
 	if discarded.RowPhase != 0 {
 		report.RowPhase = discarded.RowPhase.String()
@@ -183,6 +193,7 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 	case discardOutcomeRefused:
 		report := newDiscardReport(c.Table, outcome, discarded)
 		report.Cause, report.Detail = cause, err.Error()
+		report.PublicationRefused = refusedPublication(err)
 		return c.finish(out, report, verdict.ErrRefused)
 	case discardOutcomeStopped:
 		report := newDiscardReport(c.Table, outcome, discarded)
@@ -243,6 +254,16 @@ func discardFailure(err error, discarded schemachange.Discarded) (discardOutcome
 		return discardOutcomeRefused, cause
 	}
 	return "", ""
+}
+
+// refusedPublication is the publication err names as one the discard would
+// not drop, or "" when err names none.
+func refusedPublication(err error) string {
+	foreign, ok := errors.AsType[*decode.ForeignStateError](err)
+	if !ok || foreign.Object != decode.ForeignObjectPublication {
+		return ""
+	}
+	return foreign.Name
 }
 
 // completedOutcome is the outcome of a discard that completed: discarded
@@ -392,8 +413,12 @@ func writeReleaseFailure(b *strings.Builder, report discardReport) {
 	}
 }
 
-// writeDiscarded writes one line for each leftover the report names.
+// writeDiscarded writes one line for each leftover the report names, after
+// a line saying the run's source had been replaced when it had.
 func writeDiscarded(b *strings.Builder, report discardReport) {
+	if report.SourceReplaced {
+		fmt.Fprintf(b, "  the run's source had been replaced: %s was dropped and made again after the run stopped\n", report.Table)
+	}
 	if report.Shadow != "" {
 		fmt.Fprintf(b, "  dropped shadow table %s.%s\n", report.schema, report.Shadow)
 	}

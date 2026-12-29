@@ -2,6 +2,7 @@ package preflight_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -201,4 +202,91 @@ func TestCheckCopySwapTreeRefusesWhatIsNotARoot(t *testing.T) {
 
 	_, err = f.checkTree(t, "orders", unlimitedDisk)
 	assert.ErrorIs(t, err, preflight.ErrNotPartitionTree)
+}
+
+// The tree check run by an engine role that is not the table's owner: it
+// admits a tree the owner owns throughout, comparing each partition's owner
+// to the root's and not to the connected role; it asks for replication
+// access when the run decodes WAL, which the engine role lacks; and it
+// refuses a statistics object on the root that the owner owns but cannot
+// rename, since it holds no CREATE on that object's schema.
+func TestCheckCopySwapTreeAsAnEngineRole(t *testing.T) {
+	f := newStatisticsFixture(t)
+	f.grant(t, fmt.Sprintf(`
+		CREATE TABLE %[1]s.events (
+		    id  bigint PRIMARY KEY,
+		    qty integer NOT NULL,
+		    sku text NOT NULL
+		) PARTITION BY RANGE (id);
+		CREATE TABLE %[1]s.events_low PARTITION OF %[1]s.events
+		    FOR VALUES FROM (0) TO (1000);
+		ALTER TABLE %[1]s.events OWNER TO %[2]s;
+		ALTER TABLE %[1]s.events_low OWNER TO %[2]s`,
+		f.schema, pgx.Identifier{f.owner}.Sanitize()))
+	check := func(env preflight.CopySwapEnvironment) error {
+		env.FreeDiskBytes = testutil.UnlimitedDisk
+		_, err := preflight.CheckCopySwapTree(t.Context(), f.engine, f.schema, "events", env)
+		return err
+	}
+	require.NoError(t, check(preflight.CopySwapEnvironment{}), "the owner owns the whole tree")
+
+	var privErr *preflight.PrivilegeError
+	require.ErrorAs(t, check(preflight.CopySwapEnvironment{LogicalDecoding: true}), &privErr,
+		"a run that decodes WAL needs replication access")
+
+	other := testutil.NewSchema(t, f.admin)
+	f.grant(t, fmt.Sprintf(`
+		CREATE STATISTICS %[1]s.events_stat (ndistinct) ON qty, sku FROM %[2]s.events;
+		ALTER STATISTICS %[1]s.events_stat OWNER TO %[3]s`,
+		other, f.schema, pgx.Identifier{f.owner}.Sanitize()))
+	require.ErrorAs(t, check(preflight.CopySwapEnvironment{}), &privErr,
+		"the owner cannot create in the statistics object's schema")
+}
+
+// beginRecheck opens the transaction a recheck runs in, rolled back when
+// the test ends.
+func (f copySwapShapeFixture) beginRecheck(t *testing.T) pgx.Tx {
+	t.Helper()
+	tx, err := f.pool.Begin(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if err := tx.Rollback(context.WithoutCancel(t.Context())); err != nil {
+			t.Logf("roll back recheck: %v", err)
+		}
+	})
+	return tx
+}
+
+// The copy keys every leaf on the proof's key column. A root whose key was
+// renamed away after the proof, with a non-unique column taking the old
+// name, keeps its OID and still has a supported key, so only a comparison
+// with the proof's key column and type refuses it.
+func TestRecheckCopySwapTreeShapeRefusesAPrimaryKeyRenamedAway(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.createEventsTree(t)
+	target, err := f.checkTree(t, "events", unlimitedDisk)
+	require.NoError(t, err)
+	require.NoError(t, preflight.RecheckCopySwapTreeShape(t.Context(), f.beginRecheck(t), target), "the unchanged tree rechecks")
+
+	f.exec(t, `ALTER TABLE %s.events RENAME COLUMN id TO event_id`)
+	f.exec(t, `ALTER TABLE %s.events ADD COLUMN id bigint NOT NULL DEFAULT 0`)
+
+	err = preflight.RecheckCopySwapTreeShape(t.Context(), f.beginRecheck(t), target)
+	require.ErrorIs(t, err, preflight.ErrCopySwapProofMismatch)
+}
+
+// A shadow build lists the leaves it mirrors in a read of its own, after
+// the recheck counted them, so the proof judges that list against the
+// ceiling it was admitted under: a tree of three leaves admitted under a
+// ceiling of three takes three, and a fourth attached between the two
+// reads is refused for the leaf count.
+func TestCopySwapTargetAdmitsLeavesUpToItsCeiling(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.createEventsTree(t)
+	target, err := f.checkTree(t, "events", preflight.CopySwapEnvironment{FreeDiskBytes: testutil.UnlimitedDisk, MaxPartitions: 3})
+	require.NoError(t, err)
+
+	require.NoError(t, target.AdmitLeafCount(3))
+	err = target.AdmitLeafCount(4)
+	assert.Equal(t, preflight.CopySwapCausePartitionCount, preflight.CopySwapRefusalCauseOf(err))
 }

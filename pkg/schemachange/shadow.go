@@ -194,19 +194,19 @@ func (b BuiltShadow) ConversionFingerprint() string { return b.conversionFingerp
 // and the transaction confirms from its own connection that the lock
 // session's backend holds the table before its first write.
 func BuildShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, st statement.Statement, opts Options) (BuiltShadow, error) {
+	if err := checkProof(target); err != nil {
+		return BuiltShadow{}, err
+	}
 	if target.Tree() {
 		return BuiltShadow{}, fmt.Errorf("%w: %s.%s is the root of a partition tree, whose shadow BuildShadowTree builds", preflight.ErrCopySwapProofMismatch, target.Schema(), target.Table())
 	}
 	return buildShadowFor(ctx, pool, lock, target, st, opts)
 }
 
-// buildShadowFor is BuildShadow and BuildShadowTree past the check that the
-// proof is the kind each builds.
+// buildShadowFor is BuildShadow and BuildShadowTree past the checks that the
+// proof is populated and the kind each builds.
 func buildShadowFor(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, st statement.Statement, opts Options) (BuiltShadow, error) {
 	if err := opts.validate(); err != nil {
-		return BuiltShadow{}, err
-	}
-	if err := checkProof(target); err != nil {
 		return BuiltShadow{}, err
 	}
 	if err := requireTableLock(lock, target.Schema(), target.Table()); err != nil {
