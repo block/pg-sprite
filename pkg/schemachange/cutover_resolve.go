@@ -67,7 +67,7 @@ func resolveUnknownOutcome(ctx context.Context, pool *pgxpool.Pool, ready Cutove
 		// INV: LK-4
 		swapped.attempts = attempt
 		swapped.carried = carried
-		swapped.oldPartitions = retainedPartitions(ready.built)
+		swapped.oldPartitions = provenPartitions(ready.built.Proof())
 		return swapped, nil
 	case errors.Is(err, ErrNotSwapped):
 		return SwappedTable{}, rolledBack(fmt.Errorf("cutover of %s.%s rolled back when its attempt was cut short: %w", schema, source, lost))

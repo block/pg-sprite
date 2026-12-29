@@ -30,6 +30,19 @@ func checkTreeDrift(ctx context.Context, tx pgx.Tx, tree shadowTree) error {
 	if err != nil {
 		return err
 	}
+	drift := treeDrift(tree, now)
+	if len(drift) == 0 {
+		return nil
+	}
+	return refuse(CausePartitionTreeDrift, nil, "the partition tree rooted at %s.%s changed since its shadow tree was built: %s; "+
+		"pause partition maintenance on the tree, then run the schema change again with --restart, which builds a new shadow tree",
+		tree.schema, tree.root, strings.Join(drift, "; "))
+}
+
+// treeDrift lists every partition of now, the tree as read, that tree does
+// not record — added — or records differently, and every partition tree
+// records that now lacks — gone — matching the two by source OID.
+func treeDrift(tree shadowTree, now []treePartition) []string {
 	unseen := make(map[uint32]shadowTreePartition, len(tree.partitions))
 	for _, p := range tree.partitions {
 		unseen[p.sourceOID] = p
@@ -51,12 +64,7 @@ func checkTreeDrift(ctx context.Context, tx pgx.Tx, tree shadowTree) error {
 			drift = append(drift, fmt.Sprintf("%s.%s gone", tree.schema, was.source))
 		}
 	}
-	if len(drift) == 0 {
-		return nil
-	}
-	return refuse(CausePartitionTreeDrift, nil, "the partition tree rooted at %s.%s changed since its shadow tree was built: %s; "+
-		"pause partition maintenance on the tree, then run the schema change again with --restart, which builds a new shadow tree",
-		tree.schema, tree.root, strings.Join(drift, "; "))
+	return drift
 }
 
 // partitionChange describes how a partition the shadow tree pairs now

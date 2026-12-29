@@ -309,7 +309,7 @@ func (r *Runner) resumeOnRow(ctx context.Context, pool *pgxpool.Pool, lock *dbco
 		// verifies, which the finish-only admission never measured.
 		return runState{}, refuseFinishAdmission(target, fmt.Sprintf("a row in phase %s whose swap has not committed", cp.Phase))
 	}
-	built, err := InspectShadow(ctx, pool, lock, target, st, r.opts.Shadow)
+	built, err := r.inspectShadow(ctx, pool, lock, target, st)
 	if errors.Is(err, ErrShadowNotFound) {
 		// INV: ST-2 — the refusal writes nothing: a live row's slot stays
 		// with the row for the operator to drop, as it does for every
@@ -445,6 +445,9 @@ func checkRowDescribes(cp checkpoint.Checkpoint, rowProof Proof, built BuiltShad
 	if cp.SourceFingerprint != built.SourceFingerprint() {
 		// INV: ST-2 — the shadow is the row's; the source moved under it.
 		return refuse(CauseResumeSourceChanged, []error{standingRun(cp)}, "%s.%s changed since the run built its shadow %s: a column, constraint, index, storage parameter, or column-owned sequence was added, dropped, or changed by something other than the engine, so the stopped run cannot resume", cp.Schema, cp.Table, cp.ShadowTable)
+	}
+	if err := checkRecordedTree(cp, rowProof, built.Proof()); err != nil {
+		return err
 	}
 	same, err := sameProof(rowProof, built.Proof())
 	if err != nil {

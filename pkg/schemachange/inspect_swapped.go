@@ -153,7 +153,20 @@ func readSwappedTable(ctx context.Context, tx pgx.Tx, expected Proof) (SwappedTa
 		statistics: pairByDerivedName(DependentStatistics, schema, table, oldStatistics, liveStatistics),
 		sequences:  sequences,
 		identities: identities,
+		// A tree's proof records every partition the swap left under the
+		// old root, which the old-tree drop confirms before it drops them.
+		oldPartitions: provenPartitions(expected),
 	}, nil
+}
+
+// provenPartitions is the OID of every source partition a tree's proof
+// records, in its order; nil for a plain table's.
+func provenPartitions(expected Proof) []uint32 {
+	var oids []uint32
+	for _, p := range expected.Partitions {
+		oids = append(oids, p.SourceOID)
+	}
+	return oids
 }
 
 // swapInFlightSQL counts the backends other than this one granted ACCESS
