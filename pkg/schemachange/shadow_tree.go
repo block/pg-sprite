@@ -462,6 +462,10 @@ func (t *shadowTree) pair(source, shadows []treePartition) []string {
 // partition p, or returns "" when it mirrors it.
 func pairMismatch(schema string, p, s treePartition) string {
 	switch {
+	case s.namespace != schema:
+		return fmt.Sprintf("shadow partition %s.%s of %s is outside the tree's schema %s", s.namespace, s.name, p.name, schema)
+	case s.relkind != shadowRelkind(p.partitionKey != ""):
+		return fmt.Sprintf("shadow partition %s.%s of %s has relkind %q, not %q", schema, s.name, p.name, s.relkind, shadowRelkind(p.partitionKey != ""))
 	case s.parent != ShadowName(schema, p.parent):
 		return fmt.Sprintf("shadow partition %s.%s of %s is under %s, not the shadow of %s", schema, s.name, p.name, s.parent, p.parent)
 	case s.bound != p.bound:
