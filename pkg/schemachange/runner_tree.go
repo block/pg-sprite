@@ -60,11 +60,19 @@ func (r *Runner) proveQuiescedTree(ctx context.Context, pool *pgxpool.Pool, lock
 		return CutoverReady{}, checksum.Report{}, err
 	}
 	if state.cp.Phase == checkpoint.PhaseCopying {
-		if err := r.copyLeaves(ctx, pool, lock, target, state); err != nil {
+		r.startPhase(progress.OperationCopy)
+		fill := leafFill{opts: r.copierOptions(), next: checkpoint.PhaseVerifying}
+		if err := r.copyLeaves(ctx, pool, lock, target, state, fill); err != nil {
 			return CutoverReady{}, checksum.Report{}, err
 		}
 	}
-	verified, report, err := r.verifyLeaves(ctx, pool, lock, target, state)
+	verified, report, err := r.verifyLeaves(ctx, lock, target, state, func(through copier.Watermark, _ int) verifyPass {
+		return func(ctx context.Context, verifier *checksum.Verifier) (checksum.Outcome, error) {
+			// INV: CO-3 — as for a plain table: a quiesced leaf has no
+			// writer to explain a difference, so a difference stops it.
+			return verifier.Check(ctx, pool, through, checksum.DivergenceAbort)
+		}
+	})
 	if err != nil {
 		return CutoverReady{}, report, err
 	}
@@ -90,48 +98,64 @@ func checkLeafProgress(cp checkpoint.Checkpoint, leaves []LeafShadow) error {
 	return nil
 }
 
+// leafFill is how a run copies its leaves: the copier options, paced in a
+// live run; in a live run, the applied position the saves record and the
+// positions the catch-up reads, which follow the copy from leaf to leaf;
+// and the phase the row moves to once the last leaf is complete.
+type leafFill struct {
+	opts      copier.Options
+	applied   appliedSource
+	positions *leafPositions
+	next      checkpoint.Phase
+}
+
 // copyLeaves copies every leaf pair in turn, each from its frontier to the
 // end of its key space, saving the frontier as a plain table's copy saves
-// its watermark, and leaves the row in PhaseVerifying once the last leaf
-// is complete.
-func (r *Runner) copyLeaves(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, state *runState) error {
+// its watermark, and leaves the row in fill.next once the last leaf is
+// complete. A leaf already complete returns at once.
+func (r *Runner) copyLeaves(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, state *runState, fill leafFill) error {
 	leaves := state.built.Leaves()
-	r.startPhase(progress.OperationCopy)
 	for i, leaf := range leaves {
 		frontier := &state.cp.PartitionProgress[i].Watermark
-		c, err := copier.NewCopier(target, leaf, lock, *frontier, r.copierOptions())
+		c, err := copier.NewCopier(target, leaf, lock, *frontier, fill.opts)
 		if err != nil {
 			return copyRefusal(err, state.cp.Schema, state.cp.Table)
 		}
 		next := checkpoint.PhaseCopying
 		if i == len(leaves)-1 {
-			next = checkpoint.PhaseVerifying
+			next = fill.next
 		}
-		if err := r.runCopy(ctx, pool, lock, copyRun{copier: c, frontier: frontier}, state, next); err != nil {
+		fill.positions.start(i, c)
+		err = r.runCopy(ctx, pool, lock, copyRun{copier: c, frontier: frontier, applied: fill.applied}, state, next)
+		fill.positions.finish(i)
+		if err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// verifyLeaves runs one verification pass per leaf pair, under
-// DivergenceAbort, saving the row with the leaf marked verified after
-// each, and returns every leaf's proof with the sum of their reports.
-func (r *Runner) verifyLeaves(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, state *runState) ([]checksum.VerifiedShadow, checksum.Report, error) {
+// leafPass is the verification pass for one leaf pair, through the
+// frontier its copy landed, given how many keys the passes before it have
+// left for the swap to compare.
+type leafPass func(through copier.Watermark, carried int) verifyPass
+
+// verifyLeaves runs one verification pass per leaf pair, saving the row
+// with the leaf marked verified after each, and returns every leaf's proof
+// with the sum of their reports.
+func (r *Runner) verifyLeaves(ctx context.Context, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, state *runState, pass leafPass) ([]checksum.VerifiedShadow, checksum.Report, error) {
 	leaves := state.built.Leaves()
 	var total checksum.Report
+	carried := 0
 	verified := make([]checksum.VerifiedShadow, 0, len(leaves))
 	for i, leaf := range leaves {
 		through := state.cp.PartitionProgress[i].Watermark
-		proof, report, err := r.verifyWith(ctx, lock, target, verifyScope{shadow: leaf, through: through}, func(ctx context.Context, verifier *checksum.Verifier) (checksum.Outcome, error) {
-			// INV: CO-3 — as for a plain table: a quiesced leaf has no
-			// writer to explain a difference, so a difference stops it.
-			return verifier.Check(ctx, pool, through, checksum.DivergenceAbort)
-		})
+		proof, report, err := r.verifyWith(ctx, lock, target, verifyScope{shadow: leaf, through: through}, pass(through, carried))
 		total = addLeafReport(total, report)
 		if err != nil {
 			return nil, total, err
 		}
+		carried += len(proof.Carried())
 		verified = append(verified, proof)
 		state.cp.PartitionProgress[i].Verified = true
 		if err := r.save(ctx, lock, state, checkpoint.PhaseVerifying); err != nil {
@@ -142,12 +166,16 @@ func (r *Runner) verifyLeaves(ctx context.Context, pool *pgxpool.Pool, lock *dbc
 }
 
 // addLeafReport adds one leaf pair's pass to the tree's report: chunks,
-// rows, and mismatches add up, and the frontier is the leaf's, which is
-// the complete watermark for every leaf a pass reaches.
+// rows, mismatches, and a live pass's settled, unsettled, and carried
+// counts add up, and the frontier is the leaf's, which is the complete
+// watermark for every leaf a pass reaches.
 func addLeafReport(total, leaf checksum.Report) checksum.Report {
 	total.Through = leaf.Through
 	total.Chunks += leaf.Chunks
 	total.Rows += leaf.Rows
 	total.Mismatches = append(total.Mismatches, leaf.Mismatches...)
+	total.Settled += leaf.Settled
+	total.Unsettled += leaf.Unsettled
+	total.Carried += leaf.Carried
 	return total
 }

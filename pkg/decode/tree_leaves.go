@@ -36,20 +36,34 @@ func (l leafTarget) PKColumn() string { return l.pkColumn }
 // is still a partitioned table and every leaf partition under it in that
 // schema, by OID and name. A publication of the root without
 // publish_via_partition_root reports each change under its leaf, so these
-// are the relations the stream may decode. Every catalog name and operator
+// are the relations the stream may decode. The tree is walked through
+// pg_inherits, which locks no relation of it, rather than through
+// pg_partition_tree, which takes ACCESS SHARE on every one: the swap's
+// drain opens its stream while the swap holds ACCESS EXCLUSIVE on the
+// tree. A partition whose detach is pending is no longer the tree's, as
+// pg_partition_tree also reports. A plain table has no partitions, so the
+// one under a partitioned table is a leaf. Every catalog name and operator
 // is qualified, so the read does not depend on the catalog session's
 // search_path (CO-9).
 const treeLeavesSQL = `
+	WITH RECURSIVE tree(relid) AS (
+		SELECT $1::pg_catalog.oid
+		UNION ALL
+		SELECT i.inhrelid
+		  FROM pg_catalog.pg_inherits i
+		  JOIN tree t ON i.inhparent OPERATOR(pg_catalog.=) t.relid
+		 WHERE NOT i.inhdetachpending
+	)
 	SELECT
 		(SELECT r.relkind OPERATOR(pg_catalog.=) 'p'
 		   FROM pg_catalog.pg_class r
 		  WHERE r.oid OPERATOR(pg_catalog.=) $1::pg_catalog.oid),
 		COALESCE(pg_catalog.array_agg(c.oid ORDER BY c.relname), '{}'),
 		COALESCE(pg_catalog.array_agg(c.relname::pg_catalog.text ORDER BY c.relname), '{}')
-	  FROM pg_catalog.pg_partition_tree($1::pg_catalog.oid::pg_catalog.regclass) t
+	  FROM tree t
 	  JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) t.relid
 	  JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
-	 WHERE t.isleaf AND c.relkind OPERATOR(pg_catalog.=) 'r' AND n.nspname OPERATOR(pg_catalog.=) $2`
+	 WHERE c.relkind OPERATOR(pg_catalog.=) 'r' AND n.nspname OPERATOR(pg_catalog.=) $2`
 
 // readTreeLeaves returns the leaf partitions of the target's tree, OID to
 // name, as the catalog session sees them now. A root that is no longer the

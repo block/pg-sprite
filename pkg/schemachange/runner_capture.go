@@ -44,17 +44,19 @@ type capture struct {
 }
 
 // startCapture opens the stream at from and starts the catch-up applying
-// it through flusher, reading positions for the keys it may write (CO-4).
+// it through flusher, reading the fill's positions for the keys it may
+// write (CO-4): one table's, or for a tree every leaf's, each change
+// judged against the leaf it was written to.
 // It returns the capture and the context the rest of the fill runs under:
 // a catch-up that fails cancels it with its error as the cause, so the
 // copy or the pass in progress stops instead of filling a shadow the
 // stream has stopped keeping current.
-func (r *Runner) startCapture(ctx context.Context, pool *pgxpool.Pool, target preflight.CopySwapTarget, flusher *applier.Flusher, positions applier.PositionSource, from decode.LSN) (*capture, context.Context, error) {
+func (r *Runner) startCapture(ctx context.Context, pool *pgxpool.Pool, target preflight.CopySwapTarget, flusher *applier.Flusher, fill liveFill, from decode.LSN) (*capture, context.Context, error) {
 	stream, err := decode.OpenStream(ctx, r.cfg, pool, target, from)
 	if err != nil {
 		return nil, nil, err
 	}
-	catchup, err := applier.NewCatchup(stream, flusher, positions, r.opts.Catchup)
+	catchup, err := r.newCatchup(stream, flusher, fill)
 	if err != nil {
 		return nil, nil, errors.Join(err, closeStream(ctx, stream))
 	}
@@ -65,6 +67,15 @@ func (r *Runner) startCapture(ctx context.Context, pool *pgxpool.Pool, target pr
 		cancel(c.err)
 	})
 	return c, liveCtx, nil
+}
+
+// newCatchup is the catch-up for the fill: a tree's judges each change
+// against its leaf's position, a table's against the one position.
+func (r *Runner) newCatchup(stream *decode.Stream, flusher *applier.Flusher, fill liveFill) (*applier.Catchup, error) {
+	if fill.leaves != nil {
+		return applier.NewTreeCatchup(stream, flusher, fill.leaves, r.opts.Catchup)
+	}
+	return applier.NewCatchup(stream, flusher, fill.positions, r.opts.Catchup)
 }
 
 // end stops the capture and waits for its goroutine, closes the stream,

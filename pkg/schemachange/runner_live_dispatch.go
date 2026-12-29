@@ -14,7 +14,8 @@ import (
 	"github.com/block/pg-sprite/pkg/statement"
 )
 
-// startFreshLive builds the shadow, creates the slot, and writes the row
+// startFreshLive builds the shadow — a shadow tree for a tree's root —
+// creates the slot, and writes the row
 // that records both, in PhaseCopying with nothing landed and the slot's
 // consistent point as the last applied position. The slot is made and the
 // row saved under the engine's lock on the slot's name, so the reaper
@@ -29,7 +30,7 @@ import (
 // or the operator. A row that landed stays, with both, whatever
 // AfterCheckpoint then returns.
 func (r *Runner) startFreshLive(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, st statement.Statement) (runState, error) {
-	built, err := BuildShadow(ctx, pool, lock, target, st, r.opts.Shadow)
+	built, err := r.buildShadow(ctx, pool, lock, target, st)
 	if errors.Is(err, ErrShadowExists) {
 		// INV: ST-2
 		return runState{}, refuse(CauseShadowUnrecorded, []error{err}, "%s.%s has a relation under its shadow's name and no checkpoint row; the row is the only record of what built it", target.Schema(), target.Table())

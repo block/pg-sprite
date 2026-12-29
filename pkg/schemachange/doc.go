@@ -30,7 +30,12 @@
 // shadow beside the copy, catches up to a marker past every change
 // committed so far, verifies live, and drains the stream under the swap's
 // lock before it renames; a stopped run's slot stays until it is resumed
-// or abandoned with decode.DropSlot.
+// or abandoned with decode.DropSlot. A partition tree under writes is
+// captured the same way, from the root's publication: the catch-up judges
+// each change against the copy of the leaf it was written to, the live
+// passes over the leaves share one budget of keys left for the swap, and
+// the drain runs once every leaf is copied. A tree run whose slot was lost
+// is refused rather than reconciled.
 // The one exception to "a shadow is only dropped on abandonment" is a
 // first save whose row does not land: the run drops the shadow it just
 // built, and the slot with it, since a shadow no row records would refuse
