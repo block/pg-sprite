@@ -2,6 +2,7 @@ package schemachange
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -23,6 +24,16 @@ func (r *Runner) buildShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbco
 	return BuildShadow(ctx, pool, lock, target, st, r.opts.Shadow)
 }
 
+// inspectShadow re-derives the shadow a stopped run left, as the target's
+// proof calls for: a shadow tree for the root of a partition tree, a
+// shadow table otherwise.
+func (r *Runner) inspectShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, st statement.Statement) (BuiltShadow, error) {
+	if target.Tree() {
+		return InspectShadowTree(ctx, pool, lock, target, st, r.opts.Shadow)
+	}
+	return InspectShadow(ctx, pool, lock, target, st, r.opts.Shadow)
+}
+
 // leafProgress is the partition progress a fresh run on built starts
 // from: one entry per leaf, in the order the build lists them, with
 // nothing landed and nothing verified; none for a shadow table.
@@ -39,10 +50,15 @@ func leafProgress(built BuiltShadow) []checkpoint.PartitionProgress {
 // frontier in the row's partition progress, then every leaf pair is
 // verified and marked so, and the tree gate is handed one proof per leaf.
 // The row's table-wide watermark stays the zero value throughout (P6).
-// Leaf i's progress is the row's entry i: a fresh run writes one entry
-// per leaf in the build's order.
+// Leaf i's progress is the row's entry i (checkLeafProgress). A resumed
+// row continues each leaf's copy from its frontier, and every leaf is
+// verified again, since a leaf's proof lives in memory only and the gate
+// needs one for each.
 // The returned report sums the leaves' passes.
 func (r *Runner) proveQuiescedTree(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, state *runState) (CutoverReady, checksum.Report, error) {
+	if err := checkLeafProgress(state.cp, state.built.Leaves()); err != nil {
+		return CutoverReady{}, checksum.Report{}, err
+	}
 	if state.cp.Phase == checkpoint.PhaseCopying {
 		if err := r.copyLeaves(ctx, pool, lock, target, state); err != nil {
 			return CutoverReady{}, checksum.Report{}, err
@@ -54,6 +70,24 @@ func (r *Runner) proveQuiescedTree(ctx context.Context, pool *pgxpool.Pool, lock
 	}
 	ready, err := GateCutoverTree(ctx, pool, lock, state.built, verified, r.opts.Shadow)
 	return ready, report, err
+}
+
+// checkLeafProgress refuses a row whose partition progress does not list
+// the shadow tree's leaves, one entry each, in the build's order: the run
+// reads each leaf's frontier and verdict by its position, and a resumed
+// row was written by an earlier run over the tree the proof records.
+func checkLeafProgress(cp checkpoint.Checkpoint, leaves []LeafShadow) error {
+	if len(cp.PartitionProgress) != len(leaves) {
+		// INV: ST-2
+		return fmt.Errorf("%w (ST-2): checkpoint row for %s.%s records %d partitions' progress for a shadow tree of %d leaves", ErrInvariantViolation, cp.Schema, cp.Table, len(cp.PartitionProgress), len(leaves))
+	}
+	for i, leaf := range leaves {
+		if cp.PartitionProgress[i].Partition != leaf.SourceTable() {
+			// INV: ST-2
+			return fmt.Errorf("%w (ST-2): checkpoint row for %s.%s records partition %s where the shadow tree has leaf %s", ErrInvariantViolation, cp.Schema, cp.Table, cp.PartitionProgress[i].Partition, leaf.SourceTable())
+		}
+	}
+	return nil
 }
 
 // copyLeaves copies every leaf pair in turn, each from its frontier to the

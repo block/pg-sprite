@@ -54,7 +54,7 @@ func newSwappedTable(ready CutoverReady, identities []IdentityColumn, carried Ca
 		identities:    identities,
 		carried:       carried,
 		attempts:      attempts,
-		oldPartitions: retainedPartitions(built),
+		oldPartitions: provenPartitions(built.Proof()),
 	}
 }
 

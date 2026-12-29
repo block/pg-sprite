@@ -41,6 +41,31 @@ type Proof struct {
 	// conversion expressions resolve among, as the build read them; absent
 	// exactly when Conversions is.
 	ConversionFingerprint string `json:"conversion_fingerprint,omitempty"`
+	// Partitions are, for the root of a partition tree, every source
+	// partition at every depth paired with its shadow partition, parents
+	// before their partitions, as the build paired them; absent for a
+	// plain table. A resume compares them with the catalog, so a partition
+	// replaced while the run was stopped is seen, and after the swap they
+	// are the only record of which partitions the old root kept.
+	Partitions []PartitionProof `json:"partitions,omitempty"`
+}
+
+// PartitionProof is one source partition of a tree and its shadow
+// partition, as the build paired them.
+type PartitionProof struct {
+	// Source, Shadow, and Parent are names in the tree's schema: the source
+	// partition, its shadow partition, and the source partition's parent.
+	Source string `json:"source"`
+	Shadow string `json:"shadow"`
+	Parent string `json:"parent"`
+	// Bound is the partition's bound as the server prints it.
+	Bound string `json:"bound"`
+	// PartitionKey is the partition's own key when it is sub-partitioned,
+	// as pg_get_partkeydef prints it; absent for a leaf.
+	PartitionKey string `json:"partition_key,omitempty"`
+	// SourceOID and ShadowOID are the two partitions' pg_class.oid.
+	SourceOID uint32 `json:"source_oid"`
+	ShadowOID uint32 `json:"shadow_oid"`
 }
 
 // Proof returns the plain view of the built shadow: each field is what the
@@ -60,6 +85,7 @@ func (b BuiltShadow) Proof() Proof {
 		CopyColumns:           b.CopyColumns(),
 		Conversions:           b.Conversions(),
 		ConversionFingerprint: b.conversionFingerprint,
+		Partitions:            b.tree.proof(),
 	}
 }
 

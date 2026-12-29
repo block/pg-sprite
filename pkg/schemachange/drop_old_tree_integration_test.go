@@ -143,16 +143,31 @@ func TestDropOldTableDropsTheRetainedTreeOfASwapWhoseCommitWasLost(t *testing.T)
 }
 
 // A resume re-derives the swap's proof from the checkpoint's Proof, which
-// records no partition tree, so it cannot say which partitions the swap
-// retained; the drop refuses such a proof for a partitioned old table
-// rather than drop whatever is under it.
-func TestDropOldTableRefusesATreeProofWithoutItsRetainedPartitions(t *testing.T) {
+// records every partition of the source tree, so the old-tree drop knows
+// what the swap retained and drops the old root with every partition. A
+// tree's proof without its partitions cannot say that, and the drop
+// refuses it for a partitioned old table rather than drop whatever is
+// under it.
+func TestDropOldTableAfterInspectSwappedDropsTheRetainedTree(t *testing.T) {
 	f := newShadowFixture(t)
 	s, _ := f.swapEventsTree(t)
-	inspected, err := schemachange.InspectSwapped(t.Context(), f.pool, s.lock, s.built.Proof(), schemachange.Options{})
-	require.NoError(t, err)
+	proof := s.built.Proof()
+	require.Len(t, proof.Partitions, 4, "events_low, events_high, events_high_a, and events_high_b")
 
-	err = schemachange.DropOldTable(t.Context(), f.pool, s.lock, inspected, schemachange.Options{})
-	assert.ErrorIs(t, err, preflight.ErrCopySwapProofMismatch)
-	assert.True(t, f.relationExists(t, schemachange.OldName(f.schema, "events")), "the retained tree is not dropped")
+	t.Run("a proof without its partitions is refused", func(t *testing.T) {
+		stripped := proof
+		stripped.Partitions = nil
+		inspected, err := schemachange.InspectSwapped(t.Context(), f.pool, s.lock, stripped, schemachange.Options{})
+		require.NoError(t, err)
+		err = schemachange.DropOldTable(t.Context(), f.pool, s.lock, inspected, schemachange.Options{})
+		assert.ErrorIs(t, err, preflight.ErrCopySwapProofMismatch)
+		assert.True(t, f.relationExists(t, schemachange.OldName(f.schema, "events")), "the retained tree is not dropped")
+	})
+
+	inspected, err := schemachange.InspectSwapped(t.Context(), f.pool, s.lock, proof, schemachange.Options{})
+	require.NoError(t, err)
+	require.NoError(t, schemachange.DropOldTable(t.Context(), f.pool, s.lock, inspected, schemachange.Options{}))
+	for _, name := range []string{"events", "events_low", "events_high", "events_high_a", "events_high_b"} {
+		assert.False(t, f.relationExists(t, schemachange.OldName(f.schema, name)), "the retained %s is dropped", name)
+	}
 }

@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/pkg/checkpoint"
-	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemachange"
 )
 
@@ -141,27 +140,4 @@ func TestRunnerAbandonsATreeRunOnADataFaultInItsLastLeaf(t *testing.T) {
 		assert.Equal(t, "character varying(20)", f.columnType(t, name, "note"), "%s keeps its shape", name)
 	}
 	assert.EqualValues(t, 3000, f.rowCount(t, "events"))
-}
-
-// A tree run that stopped cannot be resumed yet: the next Run meets the
-// stopped run's row, and the shadow inspection a resume starts from
-// refuses a tree's proof before anything is written. The row, the shadow
-// tree, and the fence on every partition stay for the operator to discard.
-func TestRunnerRefusesToResumeAStoppedTreeRun(t *testing.T) {
-	f := newRunnerFixture(t)
-	f.exec(t, eventsTree)
-	stop := errors.New("stop after the first save")
-	_, err := f.runTree(t, `ALTER TABLE %s.events ALTER COLUMN note TYPE text`, schemachange.RunOptions{
-		AfterCheckpoint: func(context.Context, checkpoint.Checkpoint) error { return stop },
-	})
-	require.ErrorIs(t, err, stop)
-	stopped := f.inspectRow(t, "events")
-	require.Equal(t, checkpoint.PhaseCopying, stopped.Phase)
-
-	_, err = f.runTree(t, `ALTER TABLE %s.events ALTER COLUMN note TYPE text`, schemachange.RunOptions{})
-	assert.ErrorIs(t, err, preflight.ErrCopySwapProofMismatch)
-
-	assert.Equal(t, stopped, f.inspectRow(t, "events"), "the refusal writes nothing")
-	assert.True(t, f.relationExists(t, schemachange.ShadowName(f.schema, "events")), "the shadow tree stays")
-	assert.Equal(t, eventsRelations, f.fencedRelations(t), "the fence stays on the root and every partition")
 }

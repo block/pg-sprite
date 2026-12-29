@@ -11,18 +11,6 @@ import (
 	"github.com/block/pg-sprite/pkg/preflight"
 )
 
-// retainedPartitions is the OID of every partition of built's source tree,
-// at every depth, in the order its proof lists them: what the swap left
-// under the old root, and what dropping the old root drops with it. It is
-// nil for a plain table.
-func retainedPartitions(built BuiltShadow) []uint32 {
-	var oids []uint32
-	for _, p := range built.tree.partitions {
-		oids = append(oids, p.sourceOID)
-	}
-	return oids
-}
-
 // inheritedPartition is one partition under a partitioned root, read from
 // pg_inherits at every depth: name is "schema.partition" for messages, and
 // namespace and relname are its schema and name, for SQL.
@@ -40,10 +28,9 @@ type inheritedPartition struct {
 // nothing copied, and a partition whose DETACH PARTITION ... CONCURRENTLY
 // began since the swap is one an operator was keeping as a table of its
 // own (partition-tree-drift). A partitioned old relation the proof records
-// no partitions for is a tree's proof InspectSwapped re-derived, which
-// cannot say what the swap retained, and is refused as a proof mismatch;
-// a plain table the proof records partitions for is the same mismatch the
-// other way. The partitions are read from pg_inherits, not
+// no partitions for cannot say what the swap retained, and is refused as a
+// proof mismatch; a plain table the proof records partitions for is the
+// same mismatch the other way. The partitions are read from pg_inherits, not
 // pg_partition_tree, so a detach-pending one is listed too.
 func confirmOldTree(ctx context.Context, tx pgx.Tx, swapped SwappedTable) error {
 	schema, old := swapped.Schema(), swapped.OldTable()
