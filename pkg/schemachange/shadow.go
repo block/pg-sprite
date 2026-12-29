@@ -463,6 +463,7 @@ type provenTable interface {
 	OwnerRole() string
 	PKColumn() string
 	DecodingName() string
+	Tree() bool
 }
 
 // checkProof refuses a zero proof: only the copy-and-swap shape check
