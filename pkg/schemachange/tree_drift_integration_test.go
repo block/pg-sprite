@@ -21,7 +21,7 @@ func (f shadowTreeFixture) builtTree(t *testing.T, ddl, root string) shadowTree 
 	tx := f.begin(t)
 	var owner string
 	require.NoError(t, tx.QueryRow(t.Context(), `SELECT current_user`).Scan(&owner))
-	tree, err := buildShadowTree(t.Context(), tx, f.schema, root, owner)
+	tree, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, root), owner)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit(t.Context()))
 	return tree

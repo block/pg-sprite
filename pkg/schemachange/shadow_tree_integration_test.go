@@ -118,7 +118,7 @@ func TestBuildShadowTreeMirrorsTheSourceTree(t *testing.T) {
 	f.exec(t, ordersTree)
 	tx := f.begin(t)
 
-	tree, err := buildShadowTree(t.Context(), tx, f.schema, "orders", f.owner)
+	tree, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "orders"), f.owner)
 	require.NoError(t, err)
 
 	assert.Equal(t, ShadowName(f.schema, "orders"), tree.shadowRoot)
@@ -186,7 +186,7 @@ func TestBuildShadowTreeRefusesWhatAPartitionCarriesOfItsOwn(t *testing.T) {
 	f.exec(t, `ALTER TABLE %s.orders_rest SET (fillfactor = 70)`)
 	tx := f.begin(t)
 
-	_, err := buildShadowTree(t.Context(), tx, f.schema, "orders", f.owner)
+	_, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "orders"), f.owner)
 	s := f.schema
 	requirePartitionLocal(t, err, "partition "+s+".orders_low has CHECK constraint orders_low_positive, index orders_low_region; "+
 		"partition "+s+".orders_mid_eu has default on column note; "+
@@ -205,7 +205,7 @@ func TestBuildShadowTreeRefusesNotNullAndRowSecurityOfAPartition(t *testing.T) {
 	f.exec(t, `CREATE POLICY mid_only ON %s.orders_mid USING (true)`)
 	tx := f.begin(t)
 
-	_, err := buildShadowTree(t.Context(), tx, f.schema, "orders", f.owner)
+	_, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "orders"), f.owner)
 	s := f.schema
 	requirePartitionLocal(t, err, "partition "+s+".orders_low has NOT NULL on column note; "+
 		"partition "+s+".orders_mid has row-level security; "+
@@ -261,7 +261,7 @@ func TestBuildShadowTreeRefusesTableMetadataOfAPartition(t *testing.T) {
 			f.exec(t, c.ddl)
 			tx := f.begin(t)
 
-			_, err := buildShadowTree(t.Context(), tx, f.schema, "orders", f.owner)
+			_, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "orders"), f.owner)
 			requirePartitionLocal(t, err, "partition "+f.schema+".orders_low has "+c.carries+"; "+shadowTreeRemedy)
 			assert.Zero(t, f.countShadows(t, tx), "nothing is created before the refusal")
 		})
@@ -277,7 +277,7 @@ func TestBuildShadowTreeRefusesAPartitionOwnedByAnotherRole(t *testing.T) {
 	f.exec(t, `ALTER TABLE %s.orders_low OWNER TO `+f.reader)
 	tx := f.begin(t)
 
-	_, err := buildShadowTree(t.Context(), tx, f.schema, "orders", f.owner)
+	_, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "orders"), f.owner)
 	requirePartitionLocal(t, err, "partition "+f.schema+".orders_low has an owner other than the root's; "+shadowTreeRemedy)
 }
 
@@ -294,7 +294,7 @@ func TestBuildShadowTreeRefusesGrantsOnAPartition(t *testing.T) {
 	f.exec(t, `REVOKE DELETE ON %s.orders_rest FROM `+pgx.Identifier{f.owner}.Sanitize())
 	tx := f.begin(t)
 
-	_, err := buildShadowTree(t.Context(), tx, f.schema, "orders", f.owner)
+	_, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "orders"), f.owner)
 	s := f.schema
 	requirePartitionLocal(t, err, "partition "+s+".orders_low has grants that differ from its shadow partition's; "+
 		"partition "+s+".orders_mid_eu has grants that differ from its shadow partition's; "+
@@ -311,7 +311,7 @@ func TestBuildShadowTreeBuildsATreeWhoseGrantWasRevokedAgain(t *testing.T) {
 	f.exec(t, `REVOKE SELECT ON %s.orders_low FROM `+f.reader)
 	tx := f.begin(t)
 
-	_, err := buildShadowTree(t.Context(), tx, f.schema, "orders", f.owner)
+	_, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "orders"), f.owner)
 	require.NoError(t, err)
 }
 
@@ -324,7 +324,7 @@ func TestBuildShadowTreeBuildsATreeInASchemaWithDefaultPrivileges(t *testing.T) 
 	f.exec(t, ordersTree)
 	tx := f.begin(t)
 
-	tree, err := buildShadowTree(t.Context(), tx, f.schema, "orders", f.owner)
+	tree, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "orders"), f.owner)
 	require.NoError(t, err)
 	assert.Len(t, tree.partitions, 4)
 	var granted int
@@ -333,6 +333,62 @@ func TestBuildShadowTreeBuildsATreeInASchemaWithDefaultPrivileges(t *testing.T) 
 		WHERE c.oid = ANY ($1) AND has_table_privilege($2, c.oid, 'SELECT')`,
 		shadowOIDs(tree), f.reader).Scan(&granted))
 	assert.Equal(t, 4, granted, "every shadow partition grants SELECT to the reader")
+}
+
+// Default privileges set after the tree was created grant each new shadow
+// partition what no source partition grants. The build compares every
+// pair's effective grants and refuses the tree, so no shadow partition is
+// left readable by a role its source partition does not admit.
+func TestBuildShadowTreeRefusesDefaultPrivilegesTheSourcePartitionsLack(t *testing.T) {
+	f := newShadowTreeFixture(t)
+	f.exec(t, ordersTree)
+	f.exec(t, `ALTER DEFAULT PRIVILEGES IN SCHEMA %s GRANT SELECT ON TABLES TO `+f.reader)
+	tx := f.begin(t)
+
+	_, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "orders"), f.owner)
+	s := f.schema
+	requirePartitionLocal(t, err, "partition "+s+".orders_low has grants that differ from its shadow partition's; "+
+		"partition "+s+".orders_mid has grants that differ from its shadow partition's; "+
+		"partition "+s+".orders_mid_eu has grants that differ from its shadow partition's; "+
+		"partition "+s+".orders_rest has grants that differ from its shadow partition's; "+shadowTreeRemedy)
+}
+
+// testTree names a tree root for a build and judges its leaf count with
+// admit.
+type testTree struct {
+	schema, root string
+	admit        func(leaves int64) error
+}
+
+func (t testTree) Schema() string                    { return t.schema }
+func (t testTree) Table() string                     { return t.root }
+func (t testTree) AdmitLeafCount(leaves int64) error { return t.admit(leaves) }
+
+// anySizeTree names a tree root admitted at any size, for tests about
+// something other than the leaf ceiling.
+func anySizeTree(schema, root string) testTree {
+	return testTree{schema: schema, root: root, admit: func(int64) error { return nil }}
+}
+
+// The build judges the leaves of the list it read, the list it is about to
+// mirror, before it creates anything: ordersTree's three leaves are
+// counted, orders_mid holding none of its own, and a refusal leaves no
+// shadow behind.
+func TestBuildShadowTreeJudgesTheLeavesItReadBeforeCreating(t *testing.T) {
+	f := newShadowTreeFixture(t)
+	f.exec(t, ordersTree)
+	tx := f.begin(t)
+	tooMany := errors.New("more leaves than the ceiling")
+	var judged int64
+	tree := testTree{schema: f.schema, root: "orders", admit: func(leaves int64) error {
+		judged = leaves
+		return tooMany
+	}}
+
+	_, err := buildShadowTree(t.Context(), tx, tree, f.owner)
+	require.ErrorIs(t, err, tooMany)
+	assert.Equal(t, int64(3), judged, "orders_low, orders_mid_eu, and orders_rest")
+	assert.Zero(t, f.countShadows(t, tx), "nothing is created")
 }
 
 // shadowOIDs lists the tree's shadow partitions.
@@ -351,7 +407,7 @@ func TestBuildShadowTreeRefusesAShadowTreeTheNamedOwnerDoesNotOwn(t *testing.T) 
 	f.exec(t, ordersTree)
 	tx := f.begin(t)
 
-	_, err := buildShadowTree(t.Context(), tx, f.schema, "orders", "someone_else")
+	_, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "orders"), "someone_else")
 	refusal, ok := errors.AsType[*RefusalError](err)
 	require.True(t, ok, "a refusal: %v", err)
 	assert.Equal(t, CauseShadowOwner, refusal.Cause)
@@ -382,7 +438,7 @@ func TestBuildShadowTreeMirrorsAFunctionKeyAndHashSubPartitions(t *testing.T) {
 			FOR VALUES WITH (MODULUS 2, REMAINDER 1)`)
 	tx := f.begin(t)
 
-	tree, err := buildShadowTree(t.Context(), tx, f.schema, "events", f.owner)
+	tree, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "events"), f.owner)
 	require.NoError(t, err)
 
 	var got []string
@@ -420,7 +476,7 @@ func TestBuildShadowTreeKeepsTheRootTablespace(t *testing.T) {
 			FOR VALUES FROM (100) TO (200)`)
 	tx := f.begin(t)
 
-	tree, err := buildShadowTree(t.Context(), tx, f.schema, "orders", f.owner)
+	tree, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "orders"), f.owner)
 	require.NoError(t, err)
 
 	var places []string
@@ -441,6 +497,29 @@ func TestBuildShadowTreeRefusesAnExistingShadowPartition(t *testing.T) {
 	f.exec(t, `CREATE TABLE %s.`+ShadowName(f.schema, "orders_mid_eu")+` (id bigint)`)
 	tx := f.begin(t)
 
-	_, err := buildShadowTree(t.Context(), tx, f.schema, "orders", f.owner)
+	_, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "orders"), f.owner)
 	require.ErrorIs(t, err, ErrShadowExists)
+}
+
+// The proof is read again after the user's statement runs on the shadow
+// root: a shadow tree that still mirrors the source re-proves as it was,
+// and one that lost a shadow partition since the build fails closed, so a
+// statement that changed the shadow tree's shape cannot leave a leaf
+// without its pair.
+func TestReproveShadowTreeRefusesAShadowTreeThatChanged(t *testing.T) {
+	f := newShadowTreeFixture(t)
+	f.exec(t, ordersTree)
+	tx := f.begin(t)
+	tree, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "orders"), f.owner)
+	require.NoError(t, err)
+
+	again, err := reproveShadowTree(t.Context(), tx, tree, f.owner)
+	require.NoError(t, err)
+	assert.Equal(t, tree, again)
+
+	_, err = tx.Exec(t.Context(), `ALTER TABLE `+pgx.Identifier{f.schema, tree.shadowRoot}.Sanitize()+
+		` DETACH PARTITION `+pgx.Identifier{f.schema, ShadowName(f.schema, "orders_low")}.Sanitize())
+	require.NoError(t, err)
+	_, err = reproveShadowTree(t.Context(), tx, tree, f.owner)
+	require.ErrorIs(t, err, ErrInvariantViolation)
 }

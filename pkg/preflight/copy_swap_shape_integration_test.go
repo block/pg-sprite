@@ -1246,3 +1246,23 @@ func TestCheckCopySwapShapeReportsMissingTable(t *testing.T) {
 	var shapeErr *preflight.UnsupportedCopySwapShapeError
 	assert.False(t, errors.As(err, &shapeErr))
 }
+
+// The plain recheck holds a table to its proof's key the same way: a key
+// renamed away, with a non-unique column taking the old name, is refused.
+func TestRecheckCopySwapShapeRefusesAPrimaryKeyRenamedAway(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.exec(t, `
+		CREATE TABLE %s.orders (
+			id bigint PRIMARY KEY,
+			note text
+		)`)
+	target, err := preflight.CheckCopySwap(t.Context(), f.pool, f.schema, "orders", unlimitedDisk)
+	require.NoError(t, err)
+	require.NoError(t, preflight.RecheckCopySwapShape(t.Context(), f.beginRecheck(t), target), "the unchanged table rechecks")
+
+	f.exec(t, `ALTER TABLE %s.orders RENAME COLUMN id TO order_id`)
+	f.exec(t, `ALTER TABLE %s.orders ADD COLUMN id bigint NOT NULL DEFAULT 0`)
+
+	err = preflight.RecheckCopySwapShape(t.Context(), f.beginRecheck(t), target)
+	require.ErrorIs(t, err, preflight.ErrCopySwapProofMismatch)
+}

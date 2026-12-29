@@ -2358,7 +2358,10 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   `bigint` column, refused otherwise as `copy-and-swap-pk-unsupported`
   ([D4](copy-and-swap-design.md#d4--restrict-the-chunk-key-to-one-integer-family-primary-key))
   — and the schema change must not drop it or convert it through a `USING` expression. The PK
-  is simultaneously chunk key, conflict target, and resume watermark. *Source:* [low-level-design](low-level-design.md#table-shape-requirements-preconditions-to-even-start), Spirit.
+  is simultaneously chunk key, conflict target, and resume watermark. The shadow build and
+  the swap recheck the key against the proof's column and type (`RecheckCopySwapShape`,
+  `RecheckCopySwapTreeShape`), so a key renamed away after the proof, with another column
+  taking its name, is a proof mismatch. *Source:* [low-level-design](low-level-design.md#table-shape-requirements-preconditions-to-even-start), Spirit.
 - **RF-2** — No object the swap does not carry may depend on the table: no FKs referencing
   it, no triggers on it, no dependent **views**, no **publication** other than the engine's own
   publishing it (explicit, `FOR ALL TABLES`, or `FOR TABLES IN SCHEMA`), no **subscription**
