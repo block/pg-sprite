@@ -293,7 +293,7 @@ func executeCreateWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, at pr
 	defer func() {
 		// INV: LK-2 — bounded, so a stalled network cannot hold the caller
 		// past its stop.
-		_ = rollbackBounded(ctx, tx)
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 	settings := "SET LOCAL lock_timeout = " + strconv.FormatInt(b.LockTimeout.Milliseconds(), 10) + "; SET LOCAL statement_timeout = " + strconv.FormatInt(b.StatementTimeout.Milliseconds(), 10)
 	if _, err := tx.Exec(ctx, settings); err != nil {
@@ -398,7 +398,7 @@ func executeCreateWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, at pr
 		return RowSecurityReport{}, fmt.Errorf("%w: RS-6: row security did not converge: %w", ErrInvariantViolation, err)
 	}
 	if run.preview {
-		if err := rollbackBounded(ctx, tx); err != nil {
+		if err := dbconn.RollbackBounded(ctx, tx); err != nil {
 			return RowSecurityReport{}, fmt.Errorf("roll back the create with row security preview for %s: %w", target, err)
 		}
 		return report, nil

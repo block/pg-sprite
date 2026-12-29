@@ -23,6 +23,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/block/pg-sprite/pkg/dbconn"
 )
 
 // recoveryLockTimeout bounds every lock wait the recovery makes on its own
@@ -326,7 +328,7 @@ func quarantineAbandonedIndex(ctx context.Context, conn *pgxpool.Conn, target in
 		// means the connection died or the bounded rollback ran out, and
 		// either way the connection is closed and the server aborts the
 		// transaction with its session.
-		_ = rollbackBounded(ctx, tx)
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 
 	if err := boundAbandonmentProof(ctx, tx); err != nil {

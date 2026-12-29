@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/progress"
 	"github.com/block/pg-sprite/pkg/statement"
 )
@@ -136,7 +137,7 @@ func executeAcceptedBlocking(ctx context.Context, pool *pgxpool.Pool, sql string
 		// INV: LK-2 — bounded, so a stalled network cannot hold the caller,
 		// and the table's ACCESS EXCLUSIVE lock on a live session, past its
 		// stop.
-		_ = rollbackBounded(ctx, tx)
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 
 	// INV: AB-1 — transaction-local values override every caller/session

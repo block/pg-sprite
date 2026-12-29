@@ -12,9 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Every rollback of an executor transaction goes through rollbackBounded, so
-// a new transaction cannot roll back on the caller's context, or on a
-// detached one with no cap: the helper's own call is the package's only
+// Every rollback of an executor transaction goes through
+// dbconn.RollbackBounded, so a new transaction cannot roll back on the
+// caller's context, or on a detached one with no cap: the package makes no
 // direct Rollback call.
 func TestExecutorRollsBackOnlyThroughRollbackBounded(t *testing.T) {
 	files, err := filepath.Glob("*.go")
@@ -37,5 +37,5 @@ func TestExecutorRollsBackOnlyThroughRollbackBounded(t *testing.T) {
 			return true
 		})
 	}
-	assert.Equal(t, map[string]int{"rollback_bounded.go": 1}, calls, "direct Rollback calls per file")
+	assert.Empty(t, calls, "direct Rollback calls per file")
 }

@@ -114,7 +114,9 @@ func analyzeShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLo
 		// Redundant safety closer: after a successful Commit this returns
 		// the guaranteed ErrTxClosed; on a failure path the server aborts
 		// the transaction with its session either way.
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		// INV: LK-2 — bounded, so a stalled network cannot hold the caller
+		// past its stop.
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 	// INV: LK-2 — the ANALYZE waits on a conflicting lock no longer than
 	// the lock budget and runs no longer than the statement budget.

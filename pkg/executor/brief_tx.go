@@ -48,7 +48,7 @@ func (b briefTx) run(ctx context.Context, what string, path []string, commit boo
 		// means the connection died, which aborts the transaction anyway.
 		// INV: LK-2 — it runs detached and bounded so a cancelled run still
 		// reaches the server and a wedged socket cannot hold the build.
-		_ = rollbackBounded(ctx, tx)
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 
 	lockMS, statementMS, err := txBudgets(ctx, tx)
