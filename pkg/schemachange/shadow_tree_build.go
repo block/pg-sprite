@@ -54,7 +54,7 @@ func createShadowFor(ctx context.Context, tx pgx.Tx, target preflight.CopySwapTa
 		oid, err := createShadow(ctx, tx, target, ShadowName(target.Schema(), target.Table()), owner)
 		return oid, shadowTree{}, err
 	}
-	tree, err := buildShadowTree(ctx, tx, target.Schema(), target.Table(), owner)
+	tree, err := buildShadowTree(ctx, tx, target, owner)
 	if err != nil {
 		return 0, shadowTree{}, err
 	}

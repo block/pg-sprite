@@ -62,8 +62,17 @@ type treePartition struct {
 	attachment string
 }
 
+// treeRoot names the root of a partition tree to build the shadow of, and
+// judges the count of leaves the build lists against the ceiling the tree
+// was admitted under. preflight.CopySwapTarget is one.
+type treeRoot interface {
+	Schema() string
+	Table() string
+	AdmitLeafCount(leaves int64) error
+}
+
 // buildShadowTree creates, inside the caller's transaction, the shadow of
-// the partition tree rooted at schema.root: the shadow root as CREATE TABLE
+// the partition tree rooted at tree: the shadow root as CREATE TABLE
 // … (LIKE root INCLUDING ALL EXCLUDING IDENTITY) PARTITION BY the root's
 // key, in the root's tablespace, then each partition, parents first, as
 // CREATE TABLE … PARTITION OF its parent's shadow with the source
@@ -75,7 +84,9 @@ type treePartition struct {
 // creates must be owned by owner, the role the caller has set; it then
 // reads the shadow tree back, proves it pairs with the source tree
 // partition for partition, and refuses, CauseShadowPartitionLocal, a
-// partition whose grants differ from its shadow partition's. A refusal
+// partition whose grants differ from its shadow partition's. The tree
+// judges the count of leaves in the list it read before anything is
+// created, so the list mirrored is the list the ceiling admitted. A refusal
 // after the creates leaves them in the caller's transaction, which rolls
 // them back. It reads the source tree once and builds the tree as read;
 // the caller's tree check keeps that current.
@@ -84,7 +95,8 @@ type treePartition struct {
 // alone on the search_path, so a function, operator class, collation, or
 // type outside it is printed schema-qualified and resolves to the same
 // object on the shadow. The caller re-asserts its own search_path after.
-func buildShadowTree(ctx context.Context, tx pgx.Tx, schema, root, owner string) (shadowTree, error) {
+func buildShadowTree(ctx context.Context, tx pgx.Tx, tree treeRoot, owner string) (shadowTree, error) {
+	schema, root := tree.Schema(), tree.Table()
 	if _, err := tx.Exec(ctx, dbconn.LocalSearchPath("pg_catalog")); err != nil {
 		return shadowTree{}, fmt.Errorf("set shadow tree search_path: %w", err)
 	}
@@ -111,6 +123,9 @@ func buildShadowTree(ctx context.Context, tx pgx.Tx, schema, root, owner string)
 	if err != nil {
 		return shadowTree{}, err
 	}
+	if err := tree.AdmitLeafCount(countLeaves(source)); err != nil {
+		return shadowTree{}, err
+	}
 	if err := refusePartitionLocal(ctx, tx, schema, rootOID); err != nil {
 		return shadowTree{}, err
 	}
@@ -135,6 +150,18 @@ func buildShadowTree(ctx context.Context, tx pgx.Tx, schema, root, owner string)
 		}
 	}
 	return proveShadowTree(ctx, tx, schema, root, rootOID, owner, source)
+}
+
+// countLeaves counts the partitions that hold rows: every one that is not
+// itself partitioned.
+func countLeaves(partitions []treePartition) int64 {
+	var leaves int64
+	for _, p := range partitions {
+		if p.partitionKey == "" {
+			leaves++
+		}
+	}
+	return leaves
 }
 
 // createShadowPartition is the statement that creates p's shadow partition

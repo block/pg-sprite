@@ -435,7 +435,7 @@ func (f copySwapShapeFacts) inPartitionOrInheritanceTree() bool {
 }
 
 // RecheckCopySwapShape verifies inside the build transaction that the proven
-// relation still has the admitted shape and identity.
+// relation still has the admitted shape, identity, and primary key.
 func RecheckCopySwapShape(ctx context.Context, tx pgx.Tx, target CopySwapTarget) error {
 	facts, err := gatherCopySwapShapeFacts(ctx, tx, target.schema, target.table)
 	if err != nil {
@@ -444,7 +444,22 @@ func RecheckCopySwapShape(ctx context.Context, tx pgx.Tx, target CopySwapTarget)
 	if facts.oid != target.oid {
 		return fmt.Errorf("%w: relation OID changed from %d to %d", ErrCopySwapProofMismatch, target.oid, facts.oid)
 	}
-	return copySwapShapeError(facts)
+	if err := copySwapShapeError(facts); err != nil {
+		return err
+	}
+	return requireProvenKey(facts, target)
+}
+
+// requireProvenKey refuses a relation whose primary key is no longer the
+// column and type the proof recorded: the copy chunks and pairs rows on
+// the proof's key column, so a key renamed away, with another column
+// taking its name, would key the copy on a column that need not be unique.
+func requireProvenKey(f copySwapShapeFacts, target CopySwapTarget) error {
+	if f.pkColumn != target.pkColumn || PKType(f.pkType) != target.pkType {
+		// INV: RF-1
+		return fmt.Errorf("%w: primary key changed from %s %s to %s %s", ErrCopySwapProofMismatch, target.pkColumn, target.pkType, f.pkColumn, f.pkType)
+	}
+	return nil
 }
 
 // gatherCopySwapShapeFacts snapshots the shape facts in one query. The
