@@ -852,9 +852,11 @@ and names what it left as `PartitionedIndexLockLostError.Leftovers`, each with i
 (`TestBuildPartitionedIndexNamesWhatItLeftWhenItsLockSessionIsTerminated`,
 `TestALostLockAfterADataFaultNamesWhatTheBuildLeftAndDropsNothing`); `pkg/executor`
 `AttachPartitionOnline` (`pkg/executor/attach_partition_flow.go`) holds the parent's lock the
-same way, through the same `runUnderParentLock`, for every step from the proofs to the `ATTACH`,
+same way, through the same `runUnderParentLockThen`, for every step from the proofs to the `ATTACH`,
 so a second run on the parent is refused with `TableLockHeldError` before it reads anything
-(`TestAttachPartitionOnlineRefusesASecondRunOnTheSameParent`); `CreatePartitionOnline`
+(`TestAttachPartitionOnlineRefusesASecondRunOnTheSameParent`), and a lost lock while its index
+step builds a partitioned table's index drops nothing and names that build's leftovers the same
+way (`TestAttachPartitionOnlineNamesWhatItsIndexStepLeftWhenItsLockSessionIsTerminated`); `CreatePartitionOnline`
 (`pkg/executor/create_partition_online.go`) runs through the same flow, so the lock also covers
 its create of the table before the attach; `pkg/executor` `DropAttachLeftovers`
 (`pkg/executor/attach_leftovers.go`) holds it through the same `runUnderParentLock` while it
@@ -895,7 +897,16 @@ native and copy-and-swap executors; before a native step, a create step that add
 an attach proof's `ADD` or `DROP` of its CHECK, or the online `ATTACH PARTITION` itself
 (`pkg/executor/attach_proof.go`, `pkg/executor/attach_partition.go`, and the flow that composes
 them, `pkg/executor/attach_partition_flow.go`, whose index step's `USING INDEX` and foreign key
-step's `ADD ... NOT VALID` request their locks under `lock_timeout` without this wait) first requests its lock, it waits outside the lock queue while a reader or writer that has held a conflicting
+step's `ADD ... NOT VALID` request their locks under `lock_timeout` without this wait), or the online
+partitioned retype's swap (`pkg/executor/partitioned_retype_swap.go`: its one `ACCESS EXCLUSIVE`
+window on the tree is a bounded native attempt whose transaction drops the partitioned indexes,
+runs the `ALTER`, and attaches the copies, and rolls back when the statement rebuilt or dropped an
+index it must keep, so the window builds no index; it refuses a partition's own index the `ALTER` would
+rebuild before the first copy and again under the lock (`pkg/executor/partitioned_retype_partition_indexes.go`;
+`TestRetypeSwapRefusesAPartitionIndexAddedAfterTheCopies`), and the one scan it can hold is the `ALTER`'s
+check of a validated `CHECK` on the column against every row, which a relabel on a plain table runs
+too, under the attempt's `statement_timeout`;
+`TestRetypePartitionedColumnRollsBackARetypeThatRebuildsTheCopies`) first requests its lock, it waits outside the lock queue while a reader or writer that has held a conflicting
 lock on a table the step locks, across two reads of `pg_locks`, keeps holding it, for at most
 `RetryPolicy.HolderWait` (30 s in `DefaultRetryPolicy`), one deadline bounding the wait and its reads, then
 requests its lock under its lock budget once the holder is gone, and ends without requesting it, with
@@ -1110,6 +1121,36 @@ disconnects after it still leaves the commit waiting (`pkg/executor/sync_standby
 `TestExecuteNativeRefusesWhenTheRoleCannotSeeTheStandby`,
 `TestExecuteNativeRunsWithSynchronousStandbyConnected`,
 `TestCutoverRefusesWhileSynchronousStandbyMissing`).
+A transaction the executor opens and then abandons, on a stop or a refusal, or ends as a preview,
+rolls back through `dbconn.RollbackBounded`, the one bound on a transaction's rollback after a stop, and so does every
+copy-and-swap and checkpoint transaction that holds more than `ACCESS SHARE`: each cutover swap
+attempt, the old-table drop, the shadow drop and `DiscardGone`'s drop of the recorded shadow, the
+write fence's install and drop, the shadow build and the shadow's `ANALYZE`, each copy chunk and
+resume clear, each verification repair, each flush, the abort of a flush or verification
+transaction whose guard fails, the cutover drain's WAL marker, which runs while the swap holds its
+lock, and the checkpoint table's `Ensure`, `Save`, and `Delete`. The rollback runs on a context detached from the stop, so it still reaches the server, and
+capped at `dbconn.RollbackTimeout` (5 s, which the executor's `sessionCleanupTimeout` is defined
+as), so a network that stops delivering cannot hold the caller, or the step's lock on a live
+session, past the stop. A rollback the cap ends closes its connection, and the pool destroys it
+rather than reuse it. The cap bounds the client's wait, not the server's hold: a server that never
+hears the session close keeps its locks until it does. A drop whose `DROP TABLE` or `DROP TRIGGER`
+is its last statement takes its `ACCESS EXCLUSIVE` there, and a stop after it fails the `COMMIT`, on
+which pgx closes the connection rather than roll back, so the bound matters for a stop before it
+(`pkg/dbconn/rollback.go`;
+`TestSwapStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestDrainWALMarkerStoppedBeforeItsMarkerRollsBackWithinTheCap`,
+`TestDropOldTableStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestDropWriteFenceStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestDropShadowStoppedBeforeItsDropRollsBackWithinTheCap`,
+`TestDropRecordedShadowStoppedBeforeItsDropRollsBackWithinTheCap`,
+`TestAcceptedBlockingStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestBlockingPartitionedIndexDropStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestUnfinishedPartitionedIndexDropStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestDropTableStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestRefreshTableStatisticsStoppedRollsBackWithinTheCap`,
+`TestOptimisticAttemptStoppedRollsBackWithinTheCap`,
+`TestRollbackBoundedGivesWayWhenTheRoundTripStalls`,
+`TestExecutorRollsBackOnlyThroughRollbackBounded`).
 *Source:* [design-principles](design-principles.md#correctness-and-safety), [mysql-vs-postgresql](mysql-vs-postgresql.md#why-ddl-is-dangerous-the-lock-queue);
 CIC exception from the validation review.
 
@@ -1255,7 +1296,9 @@ A stopped unique build removes, with the same proof and drop, only its own `ON O
 indexes that no index is attached under, bounded as LK-2 requires
 ([a stopped unique build](partitioned-index-build-design.md#a-stopped-unique-build)).
 Every drop after a stop of `BuildPartitionedIndex` first proves, in its own transaction, that
-the table's advisory lock is held by the run's lock session (LK-1); a lock it cannot prove,
+the table's advisory lock is held by the run's lock session (LK-1), and so does the online
+attach's, after its index step's partitioned build stops, for the attach's lock on the parent
+(`TestAttachPartitionOnlineDropsTheTablesUniqueIndexWhenItsBuildIsStopped`); a lock it cannot prove,
 or one already reported lost, drops nothing, and a lost lock's error names what the run left
 as `PartitionedIndexLockLostError.Leftovers`.
 The one invalid index the diff does drop is a partitioned table's unfinished build's
@@ -1466,7 +1509,7 @@ The [atomic RLS contract](atomic-row-security.md) defines these executor obligat
 | RS-2 | Policy changes and convergence verification commit together or roll back | `ExecuteRowSecurity`; real DDL fault injection restores original policies |
 | RS-3 | Bound lock waits, statements, and the whole attempt | `ExecuteRowSecurity`; lock contention and deadline cancellation |
 | RS-4 | Run only admitted, qualified RLS DDL; keep scratch disposable | `RenderRowSecurityChanges` (an existing table) and `RenderRowSecurity` (a created one) from the scratch catalog, and executor readback; qualified-helper, quoted-name, and scratch-cleanup tests |
-| RS-5 | Reviewed RLS execution compares the full ordered generated SQL before target DDL, under the target lock for an existing table; a mismatch refuses without target changes | `ExecuteReviewedRowSecurity`, `ExecuteReviewedCreateWithRowSecurity`; `TestReviewedRowSecurityRechecksAfterLockWait`, `TestReviewedRowSecurityRefusesDifferentSequences`, `TestReviewedRowSecurityRefusesAnEditToAPolicyThePlanKept`, `TestExecuteReviewedCreateWithRowSecurityRefusesADifferentSequence`, `TestExecuteReviewedCreateWithRowSecurityRefusesATableThatNowExists` |
+| RS-5 | Reviewed RLS execution compares the full ordered generated SQL before target DDL, under the target lock for an existing table; a mismatch refuses without target changes | `ExecuteReviewedRowSecurity`, `ExecuteReviewedCreateWithRowSecurity`; `TestReviewedRowSecurityRechecksAfterLockWait`, `TestReviewedRowSecurityRefusesDifferentSequences`, `TestReviewedRowSecurityRefusesAnEditToAPolicyThePlanKept`, `TestReviewedRowSecurityRefusesAfterAConcurrentCommentEdit`, `TestExecuteReviewedCreateWithRowSecurityRefusesADifferentSequence`, `TestExecuteReviewedCreateWithRowSecurityRefusesATableThatNowExists` |
 | RS-6 | A table created with row security commits together with its RLS or not at all | `ExecuteCreateWithRowSecurity`; `TestExecuteCreateWithRowSecurityNeverExposesTheTableWithoutItsPolicies`, `TestExecuteCreateWithRowSecurityRollsBackTheTableWhenAPolicyFails`, `TestExecuteCreateWithRowSecurityRollsBackANameTakenAfterTheProbe` |
 
 ## State, checkpoint, and resume (ST)
@@ -1710,8 +1753,10 @@ dropped, and again at the slot for a row or holder that arrived in between
 as `resume-row-mismatch` before discarding anything (refuses-a-row-naming-another-engine-slot
 test), and `Runner.DiscardGone`, for a table dropped after its run stopped, holds a row's slot
 to the same rule (`goneRowProof`) and drops it, or one no row names, only through
-`decode.DropSlotOfGoneTable` or `decode.DropIdleSlotOfGoneTable`, the only drops that take the
-publication `DROP TABLE` left publishing no table as the engine's (`TestRunnerDiscardGone*`,
+`decode.DropSlotOfGoneTable` or `decode.DropIdleSlotOfGoneTable`, which with
+`decode.DropSlotOfDroppedSource` below are the drops that take the publication `DROP TABLE`
+left publishing no table as the engine's, each under a proof (`preflight.GoneTable`,
+`preflight.DroppedSource`) that the run's table is gone (`TestRunnerDiscardGone*`,
 `TestReapOrphanSlotsRefusesAPublicationThatPublishesNoTable`); the slot
 is dropped once the swap has committed, before the old table is settled, and a run resumed on
 a swapped row drops the slot it left too, `TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt`).
@@ -1719,9 +1764,19 @@ A discard or restart of a standing table that would drop a slot first reads the 
 the slot's name through `decode.CheckPublicationDroppable`, the judgement the slot's drop makes,
 and refuses one the drop would leave standing as `resume-publication-foreign` before dropping
 anything: a live row's in `Runner.checkDiscardable`
-(`TestRunnerDiscardRefusesALiveRunWhosePublicationPublishesNoTableBeforeDroppingAnything`,
-`TestRunnerRestartRefusesALiveRunWhosePublicationPublishesNoTableBeforeDroppingAnything`,
-`TestRunnerDiscardJudgesThePublicationOfTheSlotsName`), and an orphan's in the discard that
+(`TestRunnerDiscardRefusesAPublicationEmptiedByHandBeforeDroppingAnything`,
+`TestRunnerRestartRefusesAPublicationEmptiedByHandBeforeDroppingAnything`,
+`TestRunnerDiscardJudgesThePublicationOfTheSlotsName`). A live row's publication of the route's
+settings that publishes no table is taken with the slot, through
+`decode.DropSlotOfDroppedSource`, only under a `preflight.DroppedSource` that
+`preflight.CheckSourceDropped` mints under the table's lock when no relation bears the source
+OID the row's shadow proof records, so the run's own source was dropped, which is what emptied
+it (`TestRunnerDiscardTakesThePublicationALiveRunsDroppedSourceEmptied`,
+`TestRunnerRestartTakesThePublicationALiveRunsDroppedSourceEmptied`); a publication of other
+settings is refused even then
+(`TestRunnerDiscardRefusesAForeignPublicationOfADroppedSourceBeforeDroppingAnything`), and
+while the source stands, renamed or not, a publication emptied by hand is refused as above
+(`TestRunnerDiscardRefusesAnEmptiedPublicationOfARenamedSource`). An orphan's is refused in the discard that
 finds no row (`TestRunnerDiscardRefusesAnOrphanPublicationThatPublishesNoTableBeforeDroppingAnything`).
 The reading is not under the slot's lock, so a publication altered between it and the drop is
 met at the drop, after the shadow and the slot are gone, and the next discard refuses it up
@@ -1920,7 +1975,10 @@ owner's ownership of each extended-statistics object the swap renames, and `USAG
 `TestCheckCopySwapRefusesAStatisticsObjectInTheTablesSchemaTheOwnerCannotCreateIn`,
 `TestCheckCopySwapRefusesAStatisticsObjectTheOwnerDoesNotOwn`, and
 `TestCopyAndSwapRefusesAStatisticsObjectInASchemaWithoutCreateAtPreflight`), `CheckCopySwapShape` (PK usability, `REPLICA
-IDENTITY`, and the dependents RF-2 names), and `CheckCopySwapEnvironment`
+IDENTITY`, and the dependents RF-2 names), `CheckCopySwapTree` (the same checks for the root
+of a declarative partition tree, its shape judged across its partitions and its disk headroom
+sized over every partition, minting a target whose `Tree` reports true; no route calls it
+yet), and `CheckCopySwapEnvironment`
 (first the table owner's own `USAGE` and `CREATE` on the table's schema, which the shadow
 build runs as and an engine role's own grant does not cover, refused as a `PrivilegeError`
 naming the owner and the `GRANT` and pinned by
@@ -2027,7 +2085,10 @@ preflight check (it refuses before the route's preflight runs); *Enforced:* `pkg
 `AdmitPlanCopySwapRoute` (tests `TestRefusesClosedCopySwapTruthTable`, `TestAdmitCopySwap`).
 The partitioned foreign key build's catalog refusals are read before the first write through
 `executor.AdmitPartitionedForeignKey` (for a desired plan, `migrate.AdmitPlanPartitionedForeignKeys`);
-the build repeats them under its lock, and that reading decides.
+the build repeats them under its lock, and that reading decides. A desired plan's online
+partitioned retype has its index-shape refusal read the same way, through
+`executor.AdmitPartitionedRetype` (`migrate.AdmitPlanPartitionedRetypes`, pinned by
+`TestRunDesiredRefusesAnIndexShapeBeforeAnyStatementRuns`), and the retype repeats it under its lock.
 Both front doors run the copy-and-swap checks through `schemachange.CheckCopySwap`, which runs
 `preflight.CheckCopySwap`'s checks with the resume measure, before the route writes anything.
 *Planned enforcement:* all other execution paths in preflight. *Source:*
@@ -2311,7 +2372,10 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   `bigint` column, refused otherwise as `copy-and-swap-pk-unsupported`
   ([D4](copy-and-swap-design.md#d4--restrict-the-chunk-key-to-one-integer-family-primary-key))
   — and the schema change must not drop it or convert it through a `USING` expression. The PK
-  is simultaneously chunk key, conflict target, and resume watermark. *Source:* [low-level-design](low-level-design.md#table-shape-requirements-preconditions-to-even-start), Spirit.
+  is simultaneously chunk key, conflict target, and resume watermark. The shadow build and
+  the swap recheck the key against the proof's column and type (`RecheckCopySwapShape`,
+  `RecheckCopySwapTreeShape`), so a key renamed away after the proof, with another column
+  taking its name, is a proof mismatch. *Source:* [low-level-design](low-level-design.md#table-shape-requirements-preconditions-to-even-start), Spirit.
 - **RF-2** — No object the swap does not carry may depend on the table: no FKs referencing
   it, no triggers on it, no dependent **views**, no **publication** other than the engine's own
   publishing it (explicit, `FOR ALL TABLES`, or `FOR TABLES IN SCHEMA`), no **subscription**
@@ -2463,7 +2527,14 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   re-reads the table under its lock, `TestExecuteDropTableRefusesATableThatChanged`, and
   `ExecuteQuarantineTable`, which makes the same checks and moves the table into a schema of its
   own only once the same drop, tried and rolled back, would succeed,
-  `TestExecuteQuarantineTableRefusesATableAViewReads`),
+  `TestExecuteQuarantineTableRefusesATableAViewReads`, and `ExecutePurgeQuarantine`, which
+  drops the quarantined table and its schema without `CASCADE` only once the schema holds
+  nothing else (`ErrQuarantineNotEmpty`) and the table is no partition or inheritance child
+  of another table (`ErrDroppedTableHasParent`),
+  `TestExecutePurgeQuarantineRefusesASchemaHoldingAnotherObject`,
+  `TestExecutePurgeQuarantineRefusesATablePartitionedIntoALiveTable`,
+  `TestExecutePurgeQuarantineRefusesAnInheritanceChildOfALiveTable`,
+  `TestExecutePurgeQuarantineRefusesATableAViewReads`),
   `pkg/migrate` (`executePlan`, which runs no destructive statement that carries no dropped
   definition), `pkg/schemadiff` (`ReadDroppedObject`, `UnlistedDependents`; `Diff` plans every `NOT NULL`
   drop ahead of any statement that can rebuild the table), `pkg/plan` (`Fingerprint`, which

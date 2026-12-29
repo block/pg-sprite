@@ -41,7 +41,9 @@ func swapOnce(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSes
 		// Redundant safety closer: after a successful Commit this returns
 		// the guaranteed ErrTxClosed; on a failure path the server aborts
 		// the transaction with its session either way.
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		// INV: LK-2 — bounded, so a stalled network cannot hold the caller
+		// past its stop.
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 	backend, err := readSwapBackend(ctx, tx)
 	if err != nil {
@@ -159,10 +161,11 @@ func swapInTx(ctx context.Context, tx pgx.Tx, lock *dbconn.TableLockSession, rea
 	// The pairing the swap renames by is the one read under this lock, not
 	// the gate's earlier read: the checklist refuses any drift in between,
 	// so when it passes the two agree, and the lock makes this one final.
-	fresh, err := gateCutoverTx(ctx, tx, built, ready.verified)
+	fresh, err := gateCutoverTx(ctx, tx, built)
 	if err != nil {
 		return SwappedTable{}, err
 	}
+	fresh.verified = ready.verified
 	// The keys a live pass could not judge are compared here, where
 	// nothing can change them: after the drain, on the relations the
 	// checklist just confirmed, before any name moves.

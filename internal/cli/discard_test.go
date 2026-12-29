@@ -38,6 +38,24 @@ func TestRenderDiscardNamesWhatWasDropped(t *testing.T) {
 		"  deleted the checkpoint row (phase catching_up)\n", text)
 }
 
+// The text of a discarded run whose source had been dropped and made again
+// says so before the leftovers, so an operator can see the shadow dropped
+// was a copy of the old table, not of the one under the name now.
+func TestRenderDiscardSaysTheSourceWasReplaced(t *testing.T) {
+	text := renderDiscard(discardReport{
+		Table:          "public.orders",
+		Outcome:        discardOutcomeDiscarded,
+		RowPhase:       "catching_up",
+		Shadow:         "_pgsprite_orders_new",
+		SourceReplaced: true,
+		schema:         "public",
+	})
+	assert.Equal(t, "discarded the stopped copy-and-swap run on public.orders; its change was not run\n"+
+		"  the run's source had been replaced: public.orders was dropped and made again after the run stopped\n"+
+		"  dropped shadow table public._pgsprite_orders_new\n"+
+		"  deleted the checkpoint row (phase catching_up)\n", text)
+}
+
 // A refusal says nothing was dropped and names its cause.
 func TestRenderDiscardRefusalSaysNothingWasDropped(t *testing.T) {
 	text := renderDiscard(discardReport{

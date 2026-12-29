@@ -18,6 +18,19 @@ import (
 // bound that overlaps another partition's, or that is empty.
 const sqlstateInvalidObjectDefinition = "42P17"
 
+// sqlstateReadOnlySQLTransaction is the server's answer to a write, a
+// temporary table included, on a hot standby or in a read-only session.
+const sqlstateReadOnlySQLTransaction = "25006"
+
+// ErrPartitionScratchUnavailable means the server refused the temporary
+// copy of the parent that planning a desired partitions file builds its
+// declared bounds on: the server accepts no writes (a hot standby, or
+// default_transaction_read_only), or the role lacks TEMPORARY on the
+// database or SELECT on the parent, which the copy's LIKE reads. Without
+// the copy the plan cannot read the declared bounds as the server prints
+// them or check them for overlap, so it fails before anything runs.
+var ErrPartitionScratchUnavailable = errors.New("the partitions plan cannot create its temporary copy of the parent")
+
 // partitionScratch is an empty copy of a live partitioned table in the
 // session's temporary schema, under the parent's own name, inside a
 // transaction its caller rolls back. Partitions created on it check bounds
@@ -45,9 +58,26 @@ func newPartitionScratch(ctx context.Context, tx pgx.Tx, schema, parent string, 
 	create := "CREATE TABLE " + pgx.Identifier{"pg_temp", parent}.Sanitize() +
 		" (LIKE " + pgx.Identifier{schema, parent}.Sanitize() + ") PARTITION BY " + key
 	if _, err := tx.Exec(ctx, create); err != nil {
-		return partitionScratch{}, fmt.Errorf("create the scratch copy of %s.%s: %w", schema, parent, err)
+		return partitionScratch{}, scratchCopyError(schema, parent, err)
 	}
 	return partitionScratch{tx: tx, parent: parent}, nil
+}
+
+// scratchCopyError separates the server refusing the scratch copy of
+// schema.parent, which only the deployment can fix, from any other
+// failure to create it.
+func scratchCopyError(schema, parent string, err error) error {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+		switch pgErr.Code {
+		case sqlstateReadOnlySQLTransaction:
+			return fmt.Errorf("%w %s.%s: the server accepts no writes; plan the change against the primary: %w",
+				ErrPartitionScratchUnavailable, schema, parent, err)
+		case sqlstateInsufficientPrivilege:
+			return fmt.Errorf("%w %s.%s: grant TEMPORARY on the database, and SELECT on %s.%s, to the role pg-sprite connects as: %w",
+				ErrPartitionScratchUnavailable, schema, parent, schema, parent, err)
+		}
+	}
+	return fmt.Errorf("create the scratch copy of %s.%s: %w", schema, parent, err)
 }
 
 // declaredBounds creates each declared partition alone on the empty scratch

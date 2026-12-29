@@ -20,6 +20,11 @@ import (
 // defaults depend on the source's sequences, never the other way round, so
 // the shadow owns nothing the source needs and a cascade could only reach
 // objects the engine did not create. A missing shadow is ErrShadowNotFound.
+// For a partition tree's proof the shadow is the shadow root, a partitioned
+// table, which takes its shadow partitions with it; it is dropped only
+// when every relation under it wears a shadow's name and the source's
+// owner (requireDroppableShadowTree), so the drop cannot reach a table
+// attached to the shadow root that this engine did not create.
 func DropShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, opts Options) error {
 	return dropShadowOf(ctx, pool, lock, target, opts)
 }
@@ -54,7 +59,9 @@ func dropShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockS
 		// Redundant safety closer: after a successful Commit this returns
 		// the guaranteed ErrTxClosed; on a failure path the server aborts
 		// the transaction with its session either way.
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		// INV: LK-2 — bounded, so a stalled network cannot hold the caller
+		// past its stop.
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 	if err := setBuildSession(ctx, tx, target, opts); err != nil {
 		return err
@@ -65,7 +72,7 @@ func dropShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockS
 	// The proof's owner, not the live source's: the shadow was created under
 	// SET LOCAL ROLE of the proof's owner, so that is the owner this
 	// engine's shadow has, and the source may no longer exist to ask.
-	if _, err := resolveShadow(ctx, tx, target.Schema(), shadow, target.OwnerRole()); err != nil {
+	if err := resolveDroppableShadow(ctx, tx, target); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, "DROP TABLE "+pgx.Identifier{target.Schema(), shadow}.Sanitize()); err != nil {

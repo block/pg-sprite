@@ -2,9 +2,11 @@ package schemachange
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -49,6 +51,22 @@ func NameHash(schema, table string) string {
 // ShadowName is the shadow table's name for a source table.
 func ShadowName(schema, table string) string {
 	return namePrefix + NameHash(schema, table) + "_new"
+}
+
+// isShadowName reports whether name has the shape ShadowName gives every
+// name it derives: the engine's prefix, a sixteen-hex-digit hash, and
+// "_new". It cannot say which table derived it; SourceOfDerivedName can.
+func isShadowName(name string) bool {
+	hash, ok := strings.CutPrefix(name, namePrefix)
+	if !ok {
+		return false
+	}
+	hash, ok = strings.CutSuffix(hash, "_new")
+	if !ok || len(hash) != 16 {
+		return false
+	}
+	_, err := hex.DecodeString(hash)
+	return err == nil
 }
 
 // OldName is the retained source table's name after cutover.

@@ -73,7 +73,7 @@ func requirePlanWithAdvisories(t *testing.T, cmd *MigrateCmd, disposition router
 		require.ErrorIs(t, err, verdict.ErrRefused, "the text dry run exits with the refusal code too")
 	}
 	for _, a := range want {
-		assert.Contains(t, out.String(), "warning[row-type-change]:\n  column "+fmt.Sprintf("%q", a.Column))
+		assert.Contains(t, out.String(), "warning[row-type-change]:\n  "+a.Subject())
 	}
 	if len(want) == 0 {
 		assert.NotContains(t, out.String(), "row-type-change")
@@ -137,6 +137,22 @@ func TestMigrateDryRunSaferIdiomAddColumnReportsRowTypeChange(t *testing.T) {
 	require.Len(t, report.Statements, 1)
 	require.Len(t, report.Statements[0].Decisions, 1)
 	assert.Equal(t, planner.ReasonSaferIdiom, report.Statements[0].Decisions[0].Reason)
+}
+
+// A column rename breaks the application's queries that name the old
+// column, so the planner refuses it as rewrite-required and exits 2. It
+// also changes the row type a prepared SELECT * returns, so the refused plan
+// names the column by its new name and its old one, the name a failing
+// statement still uses, and its disposition and exit stay the same.
+func TestMigrateDryRunRenameColumnReportsRowTypeChange(t *testing.T) {
+	url, schema := rowTypeOrdersFixture(t)
+	cmd := newMigrateCmd(url, fmt.Sprintf(`ALTER TABLE %s.orders RENAME COLUMN legacy TO memo`, schema))
+	renamed := rowTypeChange("memo", schemadiff.ColumnRenamed)
+	renamed.PreviousColumn = "legacy"
+	report := requirePlanWithAdvisories(t, cmd, router.DispositionRewriteRequired, []schemadiff.Advisory{renamed})
+	require.Len(t, report.Statements, 1)
+	require.Len(t, report.Statements[0].Decisions, 1)
+	assert.Equal(t, planner.ReasonAppBreakingRename, report.Statements[0].Decisions[0].Reason)
 }
 
 // One statement that adds a column, retypes another, and sets that one's

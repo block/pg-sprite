@@ -11,7 +11,7 @@ import (
 // A read that covered nothing of a table has no foreign key columns and no
 // missing one; it fails closed rather than return an empty column list.
 func TestFKColumnsReadFailsClosedWhenNothingWasRead(t *testing.T) {
-	_, err := fkColumnsRead{}.of(partitionNode{oid: 1, schema: "app", name: "events"})
+	_, err := columnsRead[int16]{}.of(partitionNode{oid: 1, schema: "app", name: "events"}, columnsForForeignKey)
 
 	require.ErrorIs(t, err, ErrInvariantViolation)
 }
@@ -31,7 +31,7 @@ func TestFKColumnsReadFindsAttnumsAndRefusesAMissingColumn(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, []int16{3, 1}, attnums)
-			assert.Equal(t, fkColumnsRead{attnums: []int16{3, 1}}, read)
+			assert.Equal(t, columnsRead[int16]{columns: []int16{3, 1}}, read)
 		})
 
 		t.Run("a column the table does not have", func(t *testing.T) {
@@ -40,7 +40,7 @@ func TestFKColumnsReadFindsAttnumsAndRefusesAMissingColumn(t *testing.T) {
 
 			read, attnums, err := f.readParentFKColumns(t, []string{"id", "nope"})
 
-			assert.Equal(t, fkColumnsRead{attnums: []int16{1}, lacksColumn: true, missing: "nope"}, read)
+			assert.Equal(t, columnsRead[int16]{columns: []int16{1}, lacksColumn: true, missing: "nope"}, read)
 			require.Error(t, err)
 			assert.NotErrorIs(t, err, ErrInvariantViolation, "a missing column is the request's, not a broken invariant")
 			assert.Nil(t, attnums)
@@ -67,14 +67,14 @@ func TestFKColumnsReadFindsAttnumsAndRefusesAMissingColumn(t *testing.T) {
 			reads, err := readFKColumnsOf(t.Context(), f.begin(t), nodes, []string{"payload", "id"})
 
 			require.NoError(t, err)
-			assert.Equal(t, fkColumnsRead{attnums: []int16{3, 1}}, reads[events.oid])
-			assert.Equal(t, fkColumnsRead{attnums: []int16{2, 3}}, reads[archive.oid])
+			assert.Equal(t, columnsRead[int16]{columns: []int16{3, 1}}, reads[events.oid])
+			assert.Equal(t, columnsRead[int16]{columns: []int16{2, 3}}, reads[archive.oid])
 
 			reads, err = readFKColumnsOf(t.Context(), f.begin(t), nodes, []string{"id", "gone"})
 
 			require.NoError(t, err)
-			assert.Equal(t, fkColumnsRead{attnums: []int16{1}, lacksColumn: true, missing: "gone"}, reads[events.oid])
-			assert.Equal(t, fkColumnsRead{attnums: []int16{3}, lacksColumn: true, missing: "gone"}, reads[archive.oid])
+			assert.Equal(t, columnsRead[int16]{columns: []int16{1}, lacksColumn: true, missing: "gone"}, reads[events.oid])
+			assert.Equal(t, columnsRead[int16]{columns: []int16{3}, lacksColumn: true, missing: "gone"}, reads[archive.oid])
 		})
 
 		// A column name is at most 63 bytes, so a 64-byte name matches no
@@ -87,7 +87,7 @@ func TestFKColumnsReadFindsAttnumsAndRefusesAMissingColumn(t *testing.T) {
 
 			read, attnums, err := f.readParentFKColumns(t, []string{"id", long})
 
-			assert.Equal(t, fkColumnsRead{attnums: []int16{1}, lacksColumn: true, missing: long}, read)
+			assert.Equal(t, columnsRead[int16]{columns: []int16{1}, lacksColumn: true, missing: long}, read)
 			require.Error(t, err)
 			assert.NotErrorIs(t, err, ErrInvariantViolation, "a missing column is the request's, not a broken invariant")
 			assert.Nil(t, attnums)
@@ -101,7 +101,7 @@ func TestFKColumnsReadFindsAttnumsAndRefusesAMissingColumn(t *testing.T) {
 
 			read, _, err := f.readParentFKColumns(t, []string{"id", "nope", strings.Repeat("c", 64)})
 
-			assert.Equal(t, fkColumnsRead{attnums: []int16{1}, lacksColumn: true, missing: "nope"}, read)
+			assert.Equal(t, columnsRead[int16]{columns: []int16{1}, lacksColumn: true, missing: "nope"}, read)
 			require.Error(t, err)
 		})
 	})
@@ -109,11 +109,11 @@ func TestFKColumnsReadFindsAttnumsAndRefusesAMissingColumn(t *testing.T) {
 
 // readParentFKColumns reads the named foreign key columns of the events
 // table with the batched read, and returns the read and what of makes of it.
-func (f keyFixture) readParentFKColumns(t *testing.T, names []string) (fkColumnsRead, []int16, error) {
+func (f keyFixture) readParentFKColumns(t *testing.T, names []string) (columnsRead[int16], []int16, error) {
 	t.Helper()
 	parent := parentNodeOf(indexTarget{tableOID: f.oid(t, "events"), schema: f.schema, table: "events"})
 	reads, err := readFKColumnsOf(t.Context(), f.begin(t), []partitionNode{parent}, names)
 	require.NoError(t, err)
-	attnums, err := reads[parent.oid].of(parent)
+	attnums, err := reads[parent.oid].of(parent, columnsForForeignKey)
 	return reads[parent.oid], attnums, err
 }

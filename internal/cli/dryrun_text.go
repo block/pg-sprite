@@ -52,6 +52,7 @@ func writeDryRunTextWithCopySwapFlags(out io.Writer, pal palette, report plan.Re
 		steps += s
 		refused += r
 	}
+	writeRetypeIgnoredFlags(w, report, flags)
 	writeAdvisoryDiagnostics(w, report.Advisories)
 	if tableMissing(report) {
 		w.diag("error", "table-not-found",
@@ -187,7 +188,7 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 	}
 	for _, d := range decisions {
 		w.diag(decisionSeverity(ps, d), string(d.Reason),
-			fmt.Sprintf("%s — %s", d.Operation, decisionImpactText(d)))
+			fmt.Sprintf("%s — %s", d.Operation, decisionImpactText(ps, d)))
 		codes = appendCode(codes, string(d.Reason))
 		if d.ReadsInTimeZone != "" {
 			w.diag("note", "", fmt.Sprintf("%s converts each stored value in the session time zone %s", d.Operation, d.ReadsInTimeZone))
@@ -434,6 +435,12 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 		w.diag("note", "", "each step commits on its own, and an interrupted run is resumed by running the same statement again")
 		return 1
 	}
+	if ps.Execution == planner.ExecutionPartitionedRetype {
+		w.diag("note", "", runner+" will retype the column online instead of running the statement, so no partition's index is rebuilt under the tree-wide lock: build a copy of each partition's index that reads the column concurrently while writes continue, then retype the column and attach the copies in place of the partitioned indexes, under their names, in one brief transaction that builds no index")
+		w.diag("note", "", "the run checks the table and privilege preflight, the connection the index builds dial, and the shape of each partition's index when it starts, so this plan does not promise them; it refuses with nothing built an index whose shape it cannot carry, such as a partition's index with its own storage parameters")
+		w.diag("note", "", "a run that stops before its swap commits, including on a shape that appears while the copies build, leaves the column and the indexes unchanged and keeps the copies it built, which running the same statement again reuses; when the swap's COMMIT or the table's lock is lost, its outcome is unknown, so inspect the column's type and the indexes before running it again")
+		return 1
+	}
 	if ps.Execution == planner.ExecutionOnlineCreatePartition {
 		w.diag("note", "", runner+" will create the partition online instead of running the statement, so the parent's exclusive lock above is never taken: create the table standalone with the parent's columns, which reads the parent without blocking its reads or writes, then attach it online: give it the parent's indexes built concurrently and validated foreign keys while writes continue, and run the ATTACH, which takes SHARE UPDATE EXCLUSIVE on the parent, leaving its reads and writes running, and scans and builds nothing in one brief transaction")
 		w.diag("note", "", "each step commits on its own, and an interrupted run is resumed by running the same statement again")
@@ -562,15 +569,55 @@ func substituted(ps plan.Statement) bool {
 	return len(ps.ExecSQL) > 0 && (len(ps.ExecSQL) != 1 || ps.ExecSQL[0] != ps.SQL)
 }
 
-// decisionImpactText is impactText for one decision, naming what the
+// decisionImpactText is impactText for one decision of ps, naming what the
 // decision's own facts let it name: a column-limit decision names the table
-// at the limit and how many numbers are left.
-func decisionImpactText(d planner.Decision) string {
+// at the limit and how many numbers are left. A retype that ps runs as the
+// online partitioned retype says what the statement as written would do and
+// that the run does not do it, since the note below describes what it does.
+func decisionImpactText(ps plan.Statement, d planner.Decision) string {
 	if d.Reason == planner.ReasonColumnLimit && d.ColumnLimit != nil {
 		return "adds a column to " + planner.ColumnLimitSubject(d.ColumnLimit) +
 			"; a dropped column keeps its number until the table is rebuilt"
 	}
+	if d.Reason == planner.ReasonTypeRewrite && ps.Execution == planner.ExecutionPartitionedRetype {
+		return "run as written, the column's new type rebuilds every partition's index on the column under an exclusive lock that blocks reads and writes; pg-sprite retypes it online instead"
+	}
 	return impactText(d.Reason)
+}
+
+// writeRetypeIgnoredFlags notes, for a plan that runs a statement as the
+// online partitioned retype and none through copy-and-swap, the
+// copy-and-swap flags the dry run took that the run does not use: the
+// retype builds no shadow table and lets writes continue, so --block-writes
+// does not fence them.
+func writeRetypeIgnoredFlags(w *stickyWriter, report plan.Report, flags copySwapRunFlags) {
+	retypes := slices.ContainsFunc(report.Statements, func(ps plan.Statement) bool {
+		return ps.Disposition == router.DispositionExecute && ps.Execution == planner.ExecutionPartitionedRetype
+	})
+	if !retypes || routesCopySwap(report) {
+		return
+	}
+	var ignored []string
+	if flags.blockWrites != "" {
+		ignored = append(ignored, "--block-writes")
+	}
+	if flags.freeDisk != 0 {
+		ignored = append(ignored, "--free-disk")
+	}
+	if flags.slotLagCeiling != 0 {
+		ignored = append(ignored, "--slot-lag-ceiling")
+	}
+	if flags.keepOld {
+		ignored = append(ignored, "--keep-old")
+	}
+	if flags.restart != "" {
+		ignored = append(ignored, "--restart")
+	}
+	if len(ignored) == 0 {
+		return
+	}
+	w.diag("note", "", "the online partitioned retype does not use "+strings.Join(ignored, ", ")+
+		", which apply to a copy-and-swap: it builds no shadow table, and writes to the table continue while it builds the index copies")
 }
 
 // impactText renders what running an operation's submitted form does to

@@ -61,3 +61,18 @@ func TestDerivedNamesHaveFixedWidthUnderTheIdentifierLimit(t *testing.T) {
 	assert.Len(t, OldDependentName("public", table, dependent), 47)
 	assert.Len(t, OldDependentName("public", "w", "i"), 47)
 }
+
+// A shadow's name is recognised by its shape alone, which is what the drop
+// of a shadow tree checks every partition under the shadow root against:
+// every name ShadowName derives has it, and a retained table's, a
+// dependent's, a name with a short or non-hex hash, and an ordinary name
+// do not.
+func TestIsShadowNameKnowsTheShadowShape(t *testing.T) {
+	assert.True(t, isShadowName(ShadowName("app", "events_low")))
+	assert.True(t, isShadowName(ShadowName("public", strings.Repeat("x", 63))))
+	assert.False(t, isShadowName(OldName("app", "events_low")))
+	assert.False(t, isShadowName(OldDependentName("app", "events_low", "events_low_pkey")))
+	assert.False(t, isShadowName("_pgsprite_0123456789abcde_new"), "fifteen hex digits")
+	assert.False(t, isShadowName("_pgsprite_0123456789abcdeg_new"), "not hex")
+	assert.False(t, isShadowName("archive"))
+}

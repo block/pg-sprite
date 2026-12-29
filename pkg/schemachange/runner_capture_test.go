@@ -95,6 +95,7 @@ func TestCaptureFailedReadsEveryFailureThroughTheStop(t *testing.T) {
 		"slot lag unknown":      fmt.Errorf("%w: slot pg_sprite_orders", decode.ErrSlotLagUnknown),
 		"unsupported change":    decode.ErrUnsupportedChange,
 		"source shape changed":  decode.ErrSourceShapeChanged,
+		"source tree changed":   decode.ErrSourceTreeChanged,
 		"slot lost, typed":      &decode.SlotLostError{Slot: "pg_sprite_orders"},
 		"slot lag over ceiling": &decode.SlotLagExceededError{Slot: "pg_sprite_orders", Retained: 2, Ceiling: 1},
 	}

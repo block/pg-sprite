@@ -88,6 +88,11 @@ type CopySwapEnvironment struct {
 	// to the disk requirement; a quiesced run holds no slot, and the value
 	// is ignored.
 	SlotLagCeilingBytes int64
+	// MaxPartitions is the most leaf partitions a partition tree's run may
+	// copy (CopySwapCausePartitionCount). Zero is DefaultMaxPartitions, and
+	// a negative value is refused. Only CheckCopySwapTree reads it; a plain
+	// table has no partitions to count.
+	MaxPartitions int
 	// Held is what a stopped run that this run resumes already holds on
 	// the volume, which the free space the caller measured already
 	// excludes; the disk check requires only what is left to grow. The
@@ -146,6 +151,17 @@ type CopySwapHeld struct {
 // value). It lives here so the disk check counts the same default without
 // importing the package that enforces it.
 const DefaultSlotLagCeiling int64 = 1 << 30
+
+// DefaultMaxPartitions is the leaf ceiling a tree's run enforces when its
+// caller sets none. The swap locks every partition of both trees in one
+// transaction and renames each partition and its indexes there, and every
+// lock it holds fills a slot of the server's shared lock table
+// (max_locks_per_transaction times the connection limit). The ceiling
+// counts leaves only: the sub-partitioned partitions and every partition
+// index are locked too and not counted, so a tree of many indexed leaves
+// can need more locks than the default table holds even under the
+// ceiling. It is a size policy, not a measured bound on the swap's locks.
+const DefaultMaxPartitions = 256
 
 // CopySwapEnvironmentError reports that the cluster or the volume cannot
 // carry a copy-and-swap of the proven target. Setting names the server
@@ -413,7 +429,9 @@ const copySwapDecodingFactsColumns = `
 
 // gatherCopySwapEnvironmentFacts snapshots the settings, the slot and WAL
 // sender occupancy, the slots carrying the target's derived name, and the
-// proven relation's total size in one query. Occupancy counts every slot
+// proven table's total size in one query: its own relation plus, for a
+// partition tree's root, which stores nothing itself, every partition
+// under it at any depth, as CheckTable sums a tree. Occupancy counts every slot
 // and every WAL sender on the cluster, whatever database owns it, because
 // the limits are cluster-wide. A slot of the derived name counts as a
 // collision unless it is a logical slot of this database — that one is the
@@ -426,7 +444,11 @@ const copySwapDecodingFactsColumns = `
 // search_path the session carries.
 func gatherCopySwapEnvironmentFacts(ctx context.Context, pool *pgxpool.Pool, shape CopySwapShape) (copySwapEnvironmentFacts, error) {
 	const q = `SELECT ` + copySwapDecodingFactsColumns + `,
-		       (SELECT pg_catalog.pg_total_relation_size(c.oid) FROM pg_catalog.pg_class c
+		       (SELECT pg_catalog.pg_total_relation_size(c.oid) OPERATOR(pg_catalog.+)
+		               (SELECT COALESCE(pg_catalog.sum(pg_catalog.pg_total_relation_size(p.relid)), 0)
+		                  FROM pg_catalog.pg_partition_tree(c.oid::pg_catalog.regclass) p
+		                 WHERE p.relid OPERATOR(pg_catalog.<>) c.oid)::bigint
+		          FROM pg_catalog.pg_class c
 		         WHERE c.oid OPERATOR(pg_catalog.=) $2 AND pg_catalog.current_database() OPERATOR(pg_catalog.=) $3)`
 	var f copySwapEnvironmentFacts
 	f.slotName = shape.DecodingName()

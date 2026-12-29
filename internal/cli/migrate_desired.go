@@ -160,6 +160,10 @@ func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out
 		if !admitted {
 			return c.finishDesired(out, refusal, err)
 		}
+		refusal, admitted, err = migrate.AdmitPlanPartitionedRetypes(ctx, pool, report)
+		if !admitted {
+			return c.finishDesired(out, refusal, err)
+		}
 		// The admitted plan's first statement meets a copy-and-swap run
 		// stopped on the table, which refuses it unless it is the stopped
 		// statement.

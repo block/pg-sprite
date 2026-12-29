@@ -192,6 +192,7 @@ func partitionedIndexFailureVerdict(st statement.Statement, err error) verdict.V
 	}
 	if lost, ok := errors.AsType[*executor.PartitionedIndexLockLostError](err); ok {
 		v.Detail = partitionedIndexLockLostDetail(v.Table, lost)
+		v.PartitionedIndexLockLost = partitionedIndexLockLostField(lost)
 		return v
 	}
 	if _, commitUnknown := errors.AsType[*executor.CommitOutcomeUnknownError](err); commitUnknown {
@@ -344,6 +345,26 @@ func partitionedIndexCancelDetail(table string, cancelled *executor.PartitionedI
 	}
 	parts = append(parts, fmt.Sprintf("the partition indexes of %s built before the stop stay; run the same statement again to resume from them", table))
 	return strings.Join(parts, "; ")
+}
+
+// partitionedIndexLockLostField is the verdict's typed account of the
+// indexes a build whose lock was lost left, each index and its table
+// schema-qualified and quoted; nil when the build read the catalog back
+// and it held nothing.
+func partitionedIndexLockLostField(lost *executor.PartitionedIndexLockLostError) *verdict.PartitionedIndexLockLost {
+	if len(lost.Leftovers) == 0 && lost.ReadBack == nil {
+		return nil
+	}
+	field := &verdict.PartitionedIndexLockLost{Unverified: lost.ReadBack != nil}
+	for _, l := range lost.Leftovers {
+		field.Remaining = append(field.Remaining, verdict.PartitionedIndexLeftover{
+			Index:       pgx.Identifier{l.Schema, l.Index}.Sanitize(),
+			Table:       pgx.Identifier{l.Schema, l.Table}.Sanitize(),
+			Partitioned: l.Partitioned,
+			Drop:        l.Drop,
+		})
+	}
+	return field
 }
 
 // partitionedIndexLockLostDetail says what a partitioned index build whose
