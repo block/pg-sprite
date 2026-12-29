@@ -84,17 +84,21 @@ func TestGateCutoverTreeRefusesProofsThatDoNotCoverEveryLeafOnce(t *testing.T) {
 	t.Run("a leaf proven twice", func(t *testing.T) {
 		_, err := f.gateTree(t, s, append([]checksum.VerifiedShadow{s.leaves[0]}, s.leaves...))
 		assert.Equal(t, schemachange.CauseCutoverUnverified, schemachange.RefusalCauseOf(err))
+		assert.ErrorContains(t, err, "a second verified shadow proof for leaf "+f.schema+"."+s.leaves[0].Table())
 	})
 	t.Run("a plain table's proof", func(t *testing.T) {
 		_, err := f.gateTree(t, s, append(s.leaves, orders.verified))
 		assert.Equal(t, schemachange.CauseCutoverUnverified, schemachange.RefusalCauseOf(err))
+		assert.ErrorContains(t, err, "verified shadow proof for "+f.schema+".orders into "+orders.verified.Shadow()+" is not for a leaf pair")
 	})
 }
 
 // The swap compares every key the leaves' passes left for it under one
 // ACCESS EXCLUSIVE lock on the whole tree, so the leaves together may leave
 // no more than one pass may: three leaves each within the bound but past it
-// between them are refused.
+// between them are refused. Each proof is one the verifier could mint, so
+// the refusal is write load to verify again after, not an invariant
+// violation.
 func TestGateCutoverTreeRefusesLeavesCarryingMoreKeysBetweenThemThanAPassMayLeave(t *testing.T) {
 	f := newShadowFixture(t)
 	s := f.stageEventsTree(t)
@@ -105,7 +109,7 @@ func TestGateCutoverTreeRefusesLeavesCarryingMoreKeysBetweenThemThanAPassMayLeav
 	}
 
 	_, err := f.gateTree(t, s, leaves)
-	assert.Equal(t, schemachange.CauseCutoverUnverified, schemachange.RefusalCauseOf(err))
+	assert.Equal(t, schemachange.CauseCutoverCarryExceeded, schemachange.RefusalCauseOf(err))
 	assert.ErrorContains(t, err, "verified shadow proofs leave 1026 keys")
 }
 
@@ -147,4 +151,57 @@ func TestGateCutoverAndGateCutoverTreeRefuseTheOthersProof(t *testing.T) {
 	assert.ErrorIs(t, err, preflight.ErrCopySwapProofMismatch)
 	_, err = schemachange.GateCutoverTree(t.Context(), f.pool, orders.lock, orders.built, []checksum.VerifiedShadow{orders.verified}, schemachange.Options{})
 	assert.ErrorIs(t, err, preflight.ErrNotPartitionTree)
+}
+
+// A unique index created on one source partition after the build is one its
+// shadow partition does not have, and the swap would leave the live
+// partition without it, so the gate refuses the tree as the build refuses
+// a partition-local index (ST-5).
+func TestGateCutoverTreeRefusesAnIndexAddedToAPartitionAfterTheBuild(t *testing.T) {
+	f := newShadowFixture(t)
+	s := f.stageEventsTree(t)
+	f.exec(t, `CREATE UNIQUE INDEX events_low_id_note ON %s.events_low (id, note)`)
+
+	_, err := f.gateTree(t, s, s.leaves)
+	assert.Equal(t, schemachange.CauseShadowPartitionLocal, schemachange.RefusalCauseOf(err))
+	assert.ErrorContains(t, err, "partition "+f.schema+".events_low has index events_low_id_note")
+}
+
+// Row-level security enabled on one source partition after the build is
+// not on its shadow partition, so the gate refuses the tree.
+func TestGateCutoverTreeRefusesRowSecurityEnabledOnAPartitionAfterTheBuild(t *testing.T) {
+	f := newShadowFixture(t)
+	s := f.stageEventsTree(t)
+	f.exec(t, `ALTER TABLE %s.events_high_a ENABLE ROW LEVEL SECURITY`)
+
+	_, err := f.gateTree(t, s, s.leaves)
+	assert.Equal(t, schemachange.CauseShadowPartitionLocal, schemachange.RefusalCauseOf(err))
+	assert.ErrorContains(t, err, "partition "+f.schema+".events_high_a has row-level security")
+}
+
+// A grant on one source partition after the build is not on its shadow
+// partition, so the gate refuses the tree rather than swap in a partition
+// that lost it.
+func TestGateCutoverTreeRefusesAPartitionGrantedAfterTheBuild(t *testing.T) {
+	f, role := newShadowFixtureWithRole(t)
+	s := f.stageEventsTree(t)
+	f.exec(t, `GRANT SELECT ON %s.events_low TO `+role)
+
+	_, err := f.gateTree(t, s, s.leaves)
+	assert.Equal(t, schemachange.CauseShadowPartitionLocal, schemachange.RefusalCauseOf(err))
+	assert.ErrorContains(t, err, "partition "+f.schema+".events_low has grants that differ")
+}
+
+// Cutover swaps a plain table; a tree's CutoverReady is refused before
+// anything runs, and the source root and its shadow root stay as they were.
+func TestCutoverRefusesATreesCutoverReady(t *testing.T) {
+	f := newShadowFixture(t)
+	s := f.stageEventsTree(t)
+	ready, err := f.gateTree(t, s, s.leaves)
+	require.NoError(t, err)
+
+	_, err = schemachange.Cutover(t.Context(), f.pool, s.lock, ready, nil, schemachange.CutoverOptions{})
+	require.ErrorIs(t, err, preflight.ErrCopySwapProofMismatch)
+	assert.Equal(t, s.built.SourceOID(), f.oid(t, "events"))
+	assert.True(t, f.relationExists(t, s.built.ShadowTable()))
 }
