@@ -17,11 +17,15 @@ import (
 // nothing and, when plain, have no inheritance children
 // (ErrAttachPartitionTable), every unique index and key of the
 // parent must contain the partition key of a partitioned one and of every
-// sub-partitioned partition below it (*UniqueIndexPartitionKeyError), the
-// parent may have no EXCLUDE constraint, and no DEFERRABLE key or key whose
-// index is not the plain unique btree index on its columns, that the table
-// does not already have (CodeAttachPartitionIndexUnsupported), and a
-// DEFAULT partition needs acceptDefaultWindow
+// sub-partitioned partition below it (*UniqueIndexPartitionKeyError), a
+// column the parent declares NOT NULL may be neither a nullable column of a
+// composite type (CodeAttachPartitionColumnRowType) nor, on PostgreSQL 18,
+// one with a NOT VALID not-null constraint
+// (CodeAttachPartitionNotNullNotValid), the parent may have no EXCLUDE
+// constraint, and no DEFERRABLE key or key whose index is not the plain
+// unique btree index on its columns, that the table does not already have
+// (CodeAttachPartitionIndexUnsupported), and a DEFAULT partition needs
+// acceptDefaultWindow
 // (ErrAttachPartitionDefaultWindow). A table already
 // attached to the parent under the statement's bound is admitted, as the
 // attach only drops the proofs an earlier run left on it; under another

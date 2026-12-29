@@ -118,9 +118,10 @@ var errCleanupBudgetSpent = errors.New("the cleanup after the stop ran out of it
 // The cap is on the whole cleanup, however many statements it runs, and each
 // statement's lock waits stay under the session's lock_timeout inside it.
 //
-// sessionCleanupTimeout is the budget every other cleanup after a stop
-// already takes (a step's rollback, the lock's release), and it is longer
-// than dbconn.DefaultLockTimeout, so under the default budgets one DROP INDEX
+// sessionCleanupTimeout is also the cap on a transaction's rollback after a
+// stop, which every executor transaction takes through rollbackBounded, and
+// on the release of the lock's session, and it is longer than
+// dbconn.DefaultLockTimeout, so under the default budgets one DROP INDEX
 // can wait out its whole lock_timeout and still be reported. A cleanup
 // therefore keeps a stopped run at most 2 × sessionCleanupTimeout longer than
 // it took to stop before: the cap, then one detached step bounded by

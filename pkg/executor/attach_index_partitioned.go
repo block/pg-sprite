@@ -2,10 +2,13 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/progress"
 	"github.com/block/pg-sprite/pkg/statement"
 )
@@ -19,7 +22,8 @@ import (
 // ONLY under the derived name, each leaf's index is built concurrently, each
 // level is attached bottom up, and the build returns once the table's index
 // is valid. A rerun resumes the build from the index an earlier run left
-// under the derived name.
+// under the derived name, or creates it again when the attach's cleanup
+// after a stopped unique build dropped it (afterAttachIndexStop).
 //
 // A parent's PRIMARY KEY or UNIQUE constraint needs a key constraint of the
 // table, and the step runs the partitioned key build on the table for it
@@ -132,4 +136,38 @@ func ensureAttachPartitionedIndex(ctx context.Context, pool *pgxpool.Pool, pi pa
 		action = attachIndexFound
 	}
 	return attachIndexResult{parentIndex: pi.facts.name, action: action, index: name, indexOID: rep.IndexOID}, nil
+}
+
+// afterAttachIndexStop is the online attach's stopCleanup. When the step
+// that stopped the attach was the partitioned index build on the table
+// (a *partitionedIndexStepStop), it runs that build's own afterStop, as
+// BuildPartitionedIndex does: a unique build unwinds after its rows break
+// the index, and after a stop by the caller or from outside drops its ON
+// ONLY indexes that nothing is attached to, each proven its own and the
+// attach's table lock on parent proven held inside the drop's transaction,
+// within sessionCleanupTimeout of a stop. Nothing else the attach gave the
+// table is touched: its proofs, constraints, and finished indexes stay for
+// the rerun, which builds the dropped index again. Every other stop is
+// returned as it is.
+func afterAttachIndexStop(parent preflight.PreflightedTable) stopCleanup {
+	return func(ctx context.Context, stopErr, callerCause error, lock *dbconn.TableLockSession) error {
+		stop, ok := errors.AsType[*partitionedIndexStepStop](stopErr)
+		if !ok {
+			return stopErr
+		}
+		stop.flow.lockSchema, stop.flow.lockTable = parent.Schema(), parent.Table()
+		return stop.flow.afterStop(ctx, stopErr, callerCause, lock)
+	}
+}
+
+// withAttachIndexLockLostLeftovers names, on an attach whose table lock was
+// lost while the index step's partitioned build ran, what that build created
+// and left (withLockLostLeftovers): stepErr is the attach's own error before
+// the lost lock replaced it. Any other error is returned as it is.
+func withAttachIndexLockLostLeftovers(ctx context.Context, err, stepErr error) error {
+	stop, ok := errors.AsType[*partitionedIndexStepStop](stepErr)
+	if !ok {
+		return err
+	}
+	return stop.flow.withLockLostLeftovers(ctx, err, stepErr)
 }

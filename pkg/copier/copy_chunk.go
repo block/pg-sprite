@@ -96,7 +96,10 @@ func (c *Copier) chunkTx(ctx context.Context, pool *pgxpool.Pool, chunk Chunk, w
 // bounds it, sets the search_path the copy statement needs, puts it under
 // the source owner's role, and confirms from this connection that the lock
 // session's backend still holds the table and that the source and shadow
-// are still the relations the proofs describe. Both relations are locked by
+// are still the relations the proofs describe. For a partition tree's copy it then
+// confirms the two are still a leaf of the tree and a leaf of another
+// (confirmPartitionPair), first holding the root ONLY under its proven name.
+// Both relations are locked by
 // name before their identity is checked, so nothing can replace either one
 // between the check and the statements that follow it in the same
 // transaction. The shadow is locked in shadowMode — the mode the write that
@@ -117,6 +120,11 @@ func (c *Copier) guard(ctx context.Context, tx pgx.Tx, shadowMode lockMode) erro
 	}
 	if err := c.confirmRelations(ctx, tx); err != nil {
 		return err
+	}
+	if c.target.Tree() {
+		if err := c.confirmPartitionPair(ctx, tx); err != nil {
+			return err
+		}
 	}
 	return c.confirmResolution(ctx, tx)
 }
@@ -226,6 +234,16 @@ func (c *Copier) confirmLock(ctx context.Context, conn dbconn.AdvisoryLockHolder
 func (c *Copier) holdRelations(ctx context.Context, tx pgx.Tx, shadowMode lockMode) error {
 	source := pgx.Identifier{c.shadow.Schema(), c.shadow.SourceTable()}.Sanitize()
 	shadow := pgx.Identifier{c.shadow.Schema(), c.shadow.ShadowTable()}.Sanitize()
+	if c.target.Tree() {
+		// INV: LK-1 — the table lock is keyed on the root's name, so the
+		// root is held under that name, alone and before its leaves as
+		// PostgreSQL locks a tree, and no rename can move the name off it
+		// until the write commits (confirmPartitionPair).
+		root := "ONLY " + pgx.Identifier{c.target.Schema(), c.target.Table()}.Sanitize()
+		if err := holdRelation(ctx, tx, root, lockAccessShare); err != nil {
+			return err
+		}
+	}
 	if err := holdRelation(ctx, tx, source, lockAccessShare); err != nil {
 		return err
 	}

@@ -161,7 +161,7 @@ func NewVerifier(target preflight.CopySwapTarget, shadow copier.Shadow, lock *db
 	}
 	// The chunker validates its own options; build one now so a pass never
 	// starts with options that cannot cut.
-	if _, err := copier.NewChunker(target, copier.Watermark{}, opts.Chunker); err != nil {
+	if _, err := copier.NewSourceChunker(target, shadow, copier.Watermark{}, opts.Chunker); err != nil {
 		return nil, err
 	}
 	return &Verifier{
@@ -185,8 +185,8 @@ func checkShadow(target preflight.CopySwapTarget, shadow copier.Shadow) error {
 	if shadow.ShadowTable() == "" {
 		return fmt.Errorf("%w (ST-6): shadow proof is empty", ErrInvariantViolation)
 	}
-	if shadow.Schema() != target.Schema() || shadow.SourceTable() != target.Table() {
-		return fmt.Errorf("%w (ST-6): shadow is for %s.%s, proof is for %s.%s", ErrInvariantViolation, shadow.Schema(), shadow.SourceTable(), target.Schema(), target.Table())
+	if err := checkSource(target, shadow); err != nil {
+		return err
 	}
 	if shadow.ShadowTable() == shadow.SourceTable() {
 		return fmt.Errorf("%w (ST-6): shadow of %s.%s is the source table itself", ErrInvariantViolation, target.Schema(), target.Table())
@@ -331,7 +331,7 @@ func (v *Verifier) pass(ctx context.Context, pool *pgxpool.Pool, through copier.
 // differing chunk as mismatched. The time differ takes is not the chunk's,
 // so the chunker's sizing feedback leaves it out.
 func (v *Verifier) sweep(ctx context.Context, pool *pgxpool.Pool, stmts statements, through copier.Watermark, differ func(context.Context, observation) error) (Report, error) {
-	chunker, err := copier.NewChunker(v.target, copier.Watermark{}, v.opts.Chunker)
+	chunker, err := copier.NewSourceChunker(v.target, v.shadow, copier.Watermark{}, v.opts.Chunker)
 	if err != nil {
 		return Report{}, err
 	}

@@ -151,8 +151,8 @@ func NewStore(pool *pgxpool.Pool, opts Options) (*Store, error) {
 const saveSQL = "INSERT INTO " + tableIdent + ` (
 	schema_name, table_name, format_version, shadow_table, slot_name, publication_name,
 	watermark, last_applied_lsn, source_fingerprint, target_fingerprint, phase, updated_at, shadow_proof,
-	statement
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::pg_catalog.pg_lsn, $9, $10, $11, $12, $13, $14)
+	statement, partition_progress
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::pg_catalog.pg_lsn, $9, $10, $11, $12, $13, $14, $16)
 ON CONFLICT (schema_name, table_name) DO UPDATE SET
 	shadow_table = EXCLUDED.shadow_table,
 	slot_name = EXCLUDED.slot_name,
@@ -162,7 +162,8 @@ ON CONFLICT (schema_name, table_name) DO UPDATE SET
 	phase = EXCLUDED.phase,
 	updated_at = EXCLUDED.updated_at,
 	shadow_proof = COALESCE(EXCLUDED.shadow_proof, ` + tableIdent + `.shadow_proof),
-	statement = COALESCE(EXCLUDED.statement, ` + tableIdent + `.statement)
+	statement = COALESCE(EXCLUDED.statement, ` + tableIdent + `.statement),
+	partition_progress = EXCLUDED.partition_progress
 WHERE ` + tableIdent + `.format_version OPERATOR(pg_catalog.=) EXCLUDED.format_version
 	AND ` + tableIdent + `.source_fingerprint OPERATOR(pg_catalog.=) EXCLUDED.source_fingerprint
 	AND ` + tableIdent + `.target_fingerprint OPERATOR(pg_catalog.=) EXCLUDED.target_fingerprint
@@ -195,6 +196,10 @@ func (s *Store) Save(ctx context.Context, lock *dbconn.TableLockSession, cp Chec
 	if err := cp.validate(); err != nil {
 		return err
 	}
+	partitions, err := partitionProgressColumn(cp.PartitionProgress)
+	if err != nil {
+		return err
+	}
 	if err := requireTableLock(lock, cp.Schema, cp.Table); err != nil {
 		return err
 	}
@@ -215,7 +220,7 @@ func (s *Store) Save(ctx context.Context, lock *dbconn.TableLockSession, cp Chec
 		cp.Schema, cp.Table, FormatVersion, cp.ShadowTable, cp.SlotName, cp.PublicationName,
 		watermarkColumn(cp.Watermark), cp.LastAppliedLSN.String(),
 		cp.SourceFingerprint, cp.TargetFingerprint, cp.Phase.String(), s.opts.Clock.Now(),
-		shadowProofColumn(cp.ShadowProof), statementColumn(cp.Statement), knownPhases())
+		shadowProofColumn(cp.ShadowProof), statementColumn(cp.Statement), knownPhases(), partitions)
 	if err != nil {
 		return fmt.Errorf("save checkpoint for %s.%s: %w", cp.Schema, cp.Table, tableUnusable(err))
 	}

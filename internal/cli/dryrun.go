@@ -296,9 +296,18 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 				continue
 			}
 			// The online partitioned retype runs no sequence executor
-			// either: it builds its index copies and runs its swap itself,
-			// and reads the index shapes it carries only when it runs.
+			// either: it builds its index copies and runs its swap itself.
+			// The index shapes it refuses before the first copy are in the
+			// live catalog, so the dry run reads them and ends in the same
+			// refusal.
 			if ps.Execution == planner.ExecutionPartitionedRetype {
+				v, refused, admitErr := migrate.AdmitPartitionedRetypeCatalog(ctx, pool, st, report.Schema, ps.Decisions)
+				if admitErr != nil {
+					return admitErr
+				}
+				if refused {
+					return c.emitAlter(out, st, v)
+				}
 				continue
 			}
 			admit := migrate.AdmitRoutedSteps

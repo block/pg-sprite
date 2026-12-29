@@ -804,6 +804,26 @@ in-process decisions, as the cause does, so a `plan.Report` decoded from JSON ge
 The field is absent on every other verdict and result, and, like `standing_run`, a build
 older than the field never writes it.
 
+The online retype has two outcome codes of its own for a run that stops. A partition's index
+shape the copy cannot carry is the executor's `partitioned-retype-index-shape`, which is
+permanent; `migrate.Run` returns it as the `partitioned-index-rebuild` refusal above, with a
+nil error, and rerunning gives the same refusal until the index changes.
+`partitioned-retype-tree-changed` is a failed verdict with that code and the wrapped
+`executor.ErrRetypeTreeChanged`: the tree or its partitioned indexes changed while the copies
+were built, the copies stay, and it is not permanent, since a rerun of the same statement
+keeps them and copies what changed. The copies' names, and how an operator drops them, are in
+[When the online partitioned retype stops](limitations.md#when-the-online-partitioned-retype-stops).
+
+When the online partitioned retype stops, or its swap refuses an index that changed while the
+copies were built, with index copies standing on the partitions, its failed or refused verdict
+names them in `retype_index_copies` (`Verdict.RetypeIndexCopies`), each schema-qualified with
+every identifier quoted, read back from the catalog, and the detail gives each one's
+`DROP INDEX CONCURRENTLY`. The engine never drops them: a rerun of the same statement reuses
+them, so an adapter that abandons the change, with no run on the table in progress, drops each
+named copy to stop paying its disk and write cost ([leftover index
+copies](limitations.md#leftover-index-copies)). The field is absent when no copy stands and on
+a failed verdict whose swap `COMMIT` has an unknown outcome, which may have attached them.
+
 The adapter supplies the route's policy on `migrate.Options.CopySwap`: `Enabled`, which opens
 the route for the run (the route is in preview; the zero value keeps it closed, so an adapter
 that has not decided to run copy-and-swap gets the `copy-and-swap-not-enabled` refusal for
@@ -900,7 +920,8 @@ for a copy-and-swap the `copy`, a live run's `catch-up`, and the `checksum` pass
 engine-measured counters ([the contract](progress-report.md#obtaining-progress)). The tracker
 ends `finished` only for an executed outcome; a refusal or a failure ends it `failed`. Rows
 copied come from the tracker, not from the `OnCheckpoint` hook, whose rows carry a key
-position. `Options.Progress` replaces `Copier.Tracker`, and a policy that sets both is an
+position: the table-wide `Watermark`, or, for a run that copies a partition tree, each
+partition's frontier in `PartitionProgress` beside a zero `Watermark`. `Options.Progress` replaces `Copier.Tracker`, and a policy that sets both is an
 error before anything runs: a tracker reads one work source at a time, and the front door
 hands it the one the phase in progress owns. A tracker serves one call at a time.
 `rows_copied` counts this run's rows, rising monotonically, and
@@ -911,7 +932,8 @@ run — so a display treats `0` as unknown and a ratio over one as possible. The
 
 `OnCheckpoint` is called after every successful save of the checkpoint row with the row as
 written: `UpdatedAt` is zero (use the adapter's own clock for a save time), the
-`ShadowProof` bytes are shared with the run (treat a retained row as read-only), and the
+`ShadowProof` bytes and the `PartitionProgress` slice are shared with the run (treat a
+retained row as read-only), and the
 slot name, publication name, and applied LSN are PostgreSQL's, to be mapped into generic
 metadata before the row reaches an engine-neutral record. A live run that reconciles a lost
 slot writes its `reconciling` marker and the resumed row straight to the store, and the hook
@@ -1150,7 +1172,7 @@ pool's own settings play no part, and the session is one connection beyond the p
 length of that transaction. The report errs toward `not-skipped`: for a partitioned table the
 server names each partition it skipped rather than the table, unqualified, so a partitioned
 table whose partitions were skipped one by one, or that shares its name with a partition below
-it, reads as scanned. The executed verdict carries the same under `attach_scans`:
+it, reads as `not-skipped`, which means the server did not confirm the skip, not that it scanned. The executed verdict carries the same under `attach_scans`:
 `{"table": "skipped", "default_partition": "no-default-partition"}`, both fields always present,
 absent when no `ATTACH` ran. A host that records whether an attach blocked reads it there; a
 `not-skipped` is not a failure, since the table is attached. `migrate.Run` routes a lone
@@ -1301,15 +1323,16 @@ rerunning, see [abandoning a stopped attach](#abandoning-a-stopped-attach).
 | `attach-partition-default-window` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The parent has a `DEFAULT` partition and the caller did not accept its write window. On `ATTACH PARTITION` this is the refusal with `cause: default-write-window`: set `AcceptDefaultWriteWindow`, or detach the `DEFAULT` partition first. The online create of a partition (`CREATE TABLE ... PARTITION OF`) takes the same acknowledgement, naming the parent, and without it is refused the same way before the table is created |
 | `pool-too-small` | nothing | no, permanent | The pool holds fewer connections than a concurrent index build needs; refused before the lock is taken. Resize the pool |
 | `data-fault` | the new table's work so far, its bound proof `NOT VALID`; never the `DEFAULT` partition's proof | no, permanent | Rows of the new table fall outside the bound or break a `CHECK` of the parent, or rows of the `DEFAULT` partition fall inside the bound; for an `ATTACH PARTITION ... DEFAULT`, rows of the new table belong to other partitions of the parent, so move them into those partitions (the `*executor.AttachProofViolationError`'s `DefaultBound` is set); the error names the table and the `CHECK`, and carries SQLSTATE `23514` (`check_violation`). Move or correct those rows, then rerun |
-| `attach-partition-bound-unprovable` | nothing added; a proof an earlier run left on the `DEFAULT` partition stays | no, permanent | The partition key (a composite type or a domain over one, a nondeterministic collation, a collatable type under hash partitioning, an expression that names a `COLLATE` or a non-default operator class; see [partition keys the online attach proves](#partition-keys-the-online-attach-proves)) or the statement's bound is one the flow cannot prove ahead of the attach: a `DEFAULT` bound beside another partition whose bound is one of these, or under a hash-partitioned parent, a bound of another strategy than the key's, values that do not match the key's columns or that its type, or a constraint of its domain, rejects, an empty range, a `NULL` or an expression where a constant is required, `MINVALUE` or `MAXVALUE` in a list, or a list of more than 100 values the proof cannot match. The dry run reports it as the same refusal (`AdmitOnlineAttachCatalog`). Fix the statement, or surface to an operator when the key is the cause |
-| `attach-partition-proof-name-taken`, `attach-partition-column-missing`, `attach-partition-not-null-not-valid`, `attach-partition-column-row-type`, `attach-partition-index-unsupported` | the new table's work so far; the `DEFAULT` partition's proof dropped | no, permanent | Something on the new table or the parent stands in the way of an online attach, and the code names it: a constraint holding a name a `CHECK` needs, a column the parent declares `NOT NULL` that the table lacks, a `NOT VALID` not-null constraint, a nullable composite column, or an `EXCLUDE` or `DEFERRABLE` key of the parent. An operator resolves it, then the same statement resumes. A parent index or key the attach cannot give the table is normally refused before the table is given anything, as an `unsupported-statement`, `capability-boundary` verdict that `migrate.AdmitOnlineAttachCatalog` reports too; it reaches this code as a stop only when it was added to the parent while the run worked |
+| `attach-partition-bound-unprovable` | nothing added; a proof an earlier run left on the `DEFAULT` partition stays | no, permanent | The partition key (a composite type or a domain over one, a nondeterministic collation, a collatable type under hash partitioning; see [partition keys the online attach proves](#partition-keys-the-online-attach-proves)) or the statement's bound is one the flow cannot prove ahead of the attach: a `DEFAULT` bound beside another partition whose bound is one of these, or under a hash-partitioned parent, a bound of another strategy than the key's, values that do not match the key's columns or that its type, or a constraint of its domain, rejects, an empty range, a `NULL` or an expression where a constant is required, `MINVALUE` or `MAXVALUE` in a list, or a list of more than 100 values the proof cannot match. The dry run reports it as the same refusal (`AdmitOnlineAttachCatalog`). Fix the statement, or surface to an operator when the key is the cause |
+| `attach-partition-proof-name-taken`, `attach-partition-column-missing`, `attach-partition-not-null-not-valid`, `attach-partition-column-row-type`, `attach-partition-index-unsupported` | the new table's work so far; the `DEFAULT` partition's proof dropped | no, permanent | Something on the new table or the parent stands in the way of an online attach, and the code names it: a constraint holding a name a `CHECK` needs, a column the parent declares `NOT NULL` that the table lacks, a `NOT VALID` not-null constraint, a nullable composite column, or an `EXCLUDE` or `DEFERRABLE` key of the parent. An operator resolves it, then the same statement resumes. A parent index or key the attach cannot give the table is normally refused before the table is given anything, as an `unsupported-statement`, `capability-boundary` verdict that `migrate.AdmitOnlineAttachCatalog` reports too; it reaches this code as a stop only when it was added to the parent while the run worked. So is a column the parent declares `NOT NULL` that the table has as a nullable composite column, refused as `unsupported-statement`, `capability-boundary`, or, on PostgreSQL 18, with a `NOT VALID` not-null constraint, refused as `unsupported-statement`, `environmental`; either reaches its code as a stop only when the parent or the table gained it while the run worked |
 | `attach-partition-under-another-bound` | nothing added; the table and any proof an earlier run left, on it or on the `DEFAULT` partition, stay | no, permanent | The table is already a partition of the parent under another bound. Surface to an operator |
 | `attach-partition-parent-changed` | the new table's work so far; the `DEFAULT` partition's proof dropped | yes | The parent's `CHECK`s or `NOT NULL` columns changed during the run. Rerun the same statement; if it repeats, find what else changes the parent |
 | `attach-partition-not-ready` | the new table's work so far; the `DEFAULT` partition's proof dropped | yes | Something removed what an earlier step gave the new table or the `DEFAULT` partition, or the `DEFAULT` partition changed, before the `ATTACH`, which would then have scanned or built; it ran nothing. Rerun the same statement; if it repeats, find what else changes them |
 | `budget-lock-exceeded`, `budget-statement-exceeded`, `cancelled-by-caller`, `commit-outcome-unknown` | the new table's work so far; the `DEFAULT` partition's proof dropped unless the table is attached | yes | Rerun the same statement; it resumes. After `commit-outcome-unknown` the rerun finds the table attached or attaches it. When dropping the `DEFAULT` partition's proof after another stop runs out of budget, the budget code is reported even when that stop was permanent; the rerun finishes the drop and then reports the permanent code |
-| `invalid-index-own-leftover` with `cancelled-externally` inside | the new table's work so far, and the invalid index the stopped build left; the index step runs before the `DEFAULT` partition's proof is added, so there is none to drop | yes | A host stopped one of the index step's concurrent builds with `Tracker.CancelBuild`, or an operator cancelled its backend. Rerun the same statement when the attach is wanted again: the rerun proves the invalid index abandoned, removes it, and builds it again |
+| `invalid-index-own-leftover` with `cancelled-externally` inside | the new table's work so far, and the invalid index the stopped build left; the index step runs before the `DEFAULT` partition's proof is added, so there is none to drop | yes | A host stopped one of the index step's concurrent builds on a plain table, or a key's leaf build, with `Tracker.CancelBuild`, or an operator cancelled its backend. Rerun the same statement when the attach is wanted again: the rerun proves the invalid index abandoned, removes it, and builds it again |
+| `cancelled-externally` | the new table's work so far, and the invalid index of the leaf build the stop interrupted; for a parent's unique index, not the table's `ON ONLY` index unless partition indexes are attached under it or the cleanup could not remove it | yes | As in the row above, for a new table that is itself partitioned, whose index step runs the [partitioned index build](#outcomes-of-a-partitioned-index-build) on it. That build's `ON ONLY` unique index on the table would be cloned, valid, onto every partition created under the table, so after the stop the attach drops it when nothing is attached under it, within 10 s, as the build does ([in an online attach](partitioned-index-build-design.md#in-an-online-attach)). `*executor.PartitionedIndexCancelError` names what it removed, kept, or left, each one left with its `DROP INDEX`. Rerun the same statement: it creates the index again, recovers the leaf's invalid index, and attaches. A caller's stop of the same step is `cancelled-by-caller`, with the same cleanup and error |
 | `partitioned-key-name-taken`, `partitioned-key-conflict`, `partitioned-key-nullable-column` | the new table's work so far; the index step runs before the `DEFAULT` partition's proof is added, so there is none to drop | no, permanent | The parent's `PRIMARY KEY` or `UNIQUE` constraint reaches the new table through the partitioned key build's leaf step, and the new table stands in its way: a relation or constraint holds the name the key needs, the table already has a key constraint that conflicts with the parent's, or a primary key column allows NULL. Its error names the table to attach. An operator resolves it, then the same statement resumes |
-| `invariant-violation`, `table-lock-unconfirmed`, `table-lock-held`, and the index step's own codes | as for the row above | as in [the partitioned index build table](#outcomes-of-a-partitioned-index-build) | Route as there |
+| `invariant-violation`, `table-lock-unconfirmed`, `table-lock-held`, and the index step's own codes | as for the row above | as in [the partitioned index build table](#outcomes-of-a-partitioned-index-build) | Route as there. A lost table lock while the index step builds a partitioned table's index drops nothing and returns the same `*executor.PartitionedIndexLockLostError`, whose `Leftovers` name the table's `ON ONLY` index and the interrupted leaf's index, each with its `DROP` |
 | the foreign key step's own codes (`partitioned-foreign-key-conflict`, `partitioned-foreign-key-referenced-table`, `partitioned-foreign-key-name-taken`) and its `data-fault` with SQLSTATE `23503` | as for the row above | as in [the partitioned foreign key build table](#outcomes-of-a-partitioned-foreign-key-build) | Route as there. Here `partitioned-foreign-key-referenced-table` means a parent foreign key references a partitioned table and the table to attach is itself partitioned; a plain table is given such a key. `partitioned-foreign-key-conflict` also covers two foreign keys of the parent that differ only in their `ON DELETE` column list, which the attach does not compare: an operator drops one of the two, or runs the plain blocking `ATTACH PARTITION`. It also covers a `NOT VALID` foreign key on the table that differs from the parent's only in that list, which the attach adopts and validates under its lock from PostgreSQL 18 and pg-sprite's check before the `ATTACH` counts on 15 to 17: an operator recreates it with the parent's list, which the error names, or drops it, then the same statement resumes. The step decides every parent foreign key before it adds the first, so this refusal adds no foreign key; the proof, `NOT NULL`, and index steps before it keep what they built |
 
 Rows that break a proof `CHECK` stop the run with an `*executor.AttachProofViolationError`,
@@ -1336,7 +1359,8 @@ the pool's `lock_timeout` bounds each. A host that drives the flow as a step of 
 through `AttachPartitionOnlineAsStep` sees each statement on the tracker, and, while one of the
 index step's concurrent builds runs, that build as the step's statement with its live progress
 (operation `concurrent-index-build`, the server's phase and counters); `Tracker.CancelBuild` stops it,
-with the outcome in the `invalid-index-own-leftover` row above. A rerun that first removes an
+with the outcome in the `invalid-index-own-leftover` row above, or, on a new table that is itself
+partitioned, the `cancelled-externally` row after it. A rerun that first removes an
 earlier build's invalid index shows the build only once that removal is done, and a key's
 `ADD CONSTRAINT ... USING INDEX` shows as a brief statement after its build. An attach can run
 several builds in a row, and between two of them no build is running, so `CancelBuild` returns
@@ -1356,7 +1380,9 @@ neither table, for a partition key whose every column is one of these:
   `RANGE (word COLLATE "C")` or a collation created in the application's schema;
 - a plain column that names a non-default operator class, such as `text_pattern_ops`,
   `varchar_pattern_ops`, or `bpchar_pattern_ops`, with or without a `COLLATE`;
-- a key expression that names neither a `COLLATE` nor an operator class.
+- a key expression, under its own collation or one the key names, and with its type's default
+  operator class or one the key names, such as `RANGE (lower(word) COLLATE "C")` or
+  `RANGE (lower(path) text_pattern_ops)`.
 
 The proofs compare under the key's collation, and a range bound whose lower side does not sort
 below its upper side under that collation, such as `FROM ('a') TO ('M')` under `"C"`, is an
@@ -1365,13 +1391,11 @@ before it adds anything:
 
 - a column of a composite type, or of a domain over one;
 - a column under a nondeterministic collation;
-- a collatable column under hash partitioning;
-- a key expression that names a `COLLATE` or a non-default operator class. Partition by a plain
-  column with the same clause, or run the blocking `ATTACH` with `--force`.
+- a collatable column under hash partitioning.
 
-A plain key column that names a `COLLATE` or a non-default operator class is proven, not
-refused: a host that pre-screens such keys, routes them to a blocking attach, or caches them as
-not attachable online can drop that branch.
+A plain key column or a key expression that names a `COLLATE` or a non-default operator class
+is proven, not refused: a host that pre-screens such keys, routes them to a blocking attach, or
+caches them as not attachable online can drop that branch.
 
 #### Abandoning a stopped attach
 

@@ -852,9 +852,11 @@ and names what it left as `PartitionedIndexLockLostError.Leftovers`, each with i
 (`TestBuildPartitionedIndexNamesWhatItLeftWhenItsLockSessionIsTerminated`,
 `TestALostLockAfterADataFaultNamesWhatTheBuildLeftAndDropsNothing`); `pkg/executor`
 `AttachPartitionOnline` (`pkg/executor/attach_partition_flow.go`) holds the parent's lock the
-same way, through the same `runUnderParentLock`, for every step from the proofs to the `ATTACH`,
+same way, through the same `runUnderParentLockThen`, for every step from the proofs to the `ATTACH`,
 so a second run on the parent is refused with `TableLockHeldError` before it reads anything
-(`TestAttachPartitionOnlineRefusesASecondRunOnTheSameParent`); `CreatePartitionOnline`
+(`TestAttachPartitionOnlineRefusesASecondRunOnTheSameParent`), and a lost lock while its index
+step builds a partitioned table's index drops nothing and names that build's leftovers the same
+way (`TestAttachPartitionOnlineNamesWhatItsIndexStepLeftWhenItsLockSessionIsTerminated`); `CreatePartitionOnline`
 (`pkg/executor/create_partition_online.go`) runs through the same flow, so the lock also covers
 its create of the table before the attach; `pkg/executor` `DropAttachLeftovers`
 (`pkg/executor/attach_leftovers.go`) holds it through the same `runUnderParentLock` while it
@@ -895,7 +897,16 @@ native and copy-and-swap executors; before a native step, a create step that add
 an attach proof's `ADD` or `DROP` of its CHECK, or the online `ATTACH PARTITION` itself
 (`pkg/executor/attach_proof.go`, `pkg/executor/attach_partition.go`, and the flow that composes
 them, `pkg/executor/attach_partition_flow.go`, whose index step's `USING INDEX` and foreign key
-step's `ADD ... NOT VALID` request their locks under `lock_timeout` without this wait) first requests its lock, it waits outside the lock queue while a reader or writer that has held a conflicting
+step's `ADD ... NOT VALID` request their locks under `lock_timeout` without this wait), or the online
+partitioned retype's swap (`pkg/executor/partitioned_retype_swap.go`: its one `ACCESS EXCLUSIVE`
+window on the tree is a bounded native attempt whose transaction drops the partitioned indexes,
+runs the `ALTER`, and attaches the copies, and rolls back when the statement rebuilt or dropped an
+index it must keep, so the window builds no index; it refuses a partition's own index the `ALTER` would
+rebuild before the first copy and again under the lock (`pkg/executor/partitioned_retype_partition_indexes.go`;
+`TestRetypeSwapRefusesAPartitionIndexAddedAfterTheCopies`), and the one scan it can hold is the `ALTER`'s
+check of a validated `CHECK` on the column against every row, which a relabel on a plain table runs
+too, under the attempt's `statement_timeout`;
+`TestRetypePartitionedColumnRollsBackARetypeThatRebuildsTheCopies`) first requests its lock, it waits outside the lock queue while a reader or writer that has held a conflicting
 lock on a table the step locks, across two reads of `pg_locks`, keeps holding it, for at most
 `RetryPolicy.HolderWait` (30 s in `DefaultRetryPolicy`), one deadline bounding the wait and its reads, then
 requests its lock under its lock budget once the holder is gone, and ends without requesting it, with
@@ -1110,6 +1121,22 @@ disconnects after it still leaves the commit waiting (`pkg/executor/sync_standby
 `TestExecuteNativeRefusesWhenTheRoleCannotSeeTheStandby`,
 `TestExecuteNativeRunsWithSynchronousStandbyConnected`,
 `TestCutoverRefusesWhileSynchronousStandbyMissing`).
+A transaction the executor opens and then abandons, on a stop or a refusal, or ends as a preview,
+rolls back through `rollbackBounded`, the one bound on an executor transaction's rollback after a stop: on a context
+detached from the stop, so the rollback still reaches the server, and capped at
+`sessionCleanupTimeout` (5 s), so a network that stops delivering cannot hold the caller, or the
+step's lock on a live session, past the stop. A rollback the cap ends closes its connection, and the
+pool destroys it rather than reuse it. The cap bounds the client's wait, not the server's hold: a
+server that never hears the session close keeps its locks until it does
+(`pkg/executor/rollback_bounded.go`;
+`TestAcceptedBlockingStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestBlockingPartitionedIndexDropStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestUnfinishedPartitionedIndexDropStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestDropTableStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestRefreshTableStatisticsStoppedRollsBackWithinTheCap`,
+`TestOptimisticAttemptStoppedRollsBackWithinTheCap`,
+`TestRollbackBoundedGivesWayWhenTheRoundTripStalls`,
+`TestExecutorRollsBackOnlyThroughRollbackBounded`).
 *Source:* [design-principles](design-principles.md#correctness-and-safety), [mysql-vs-postgresql](mysql-vs-postgresql.md#why-ddl-is-dangerous-the-lock-queue);
 CIC exception from the validation review.
 
@@ -1255,7 +1282,9 @@ A stopped unique build removes, with the same proof and drop, only its own `ON O
 indexes that no index is attached under, bounded as LK-2 requires
 ([a stopped unique build](partitioned-index-build-design.md#a-stopped-unique-build)).
 Every drop after a stop of `BuildPartitionedIndex` first proves, in its own transaction, that
-the table's advisory lock is held by the run's lock session (LK-1); a lock it cannot prove,
+the table's advisory lock is held by the run's lock session (LK-1), and so does the online
+attach's, after its index step's partitioned build stops, for the attach's lock on the parent
+(`TestAttachPartitionOnlineDropsTheTablesUniqueIndexWhenItsBuildIsStopped`); a lock it cannot prove,
 or one already reported lost, drops nothing, and a lost lock's error names what the run left
 as `PartitionedIndexLockLostError.Leftovers`.
 The one invalid index the diff does drop is a partitioned table's unfinished build's
@@ -1932,7 +1961,10 @@ owner's ownership of each extended-statistics object the swap renames, and `USAG
 `TestCheckCopySwapRefusesAStatisticsObjectInTheTablesSchemaTheOwnerCannotCreateIn`,
 `TestCheckCopySwapRefusesAStatisticsObjectTheOwnerDoesNotOwn`, and
 `TestCopyAndSwapRefusesAStatisticsObjectInASchemaWithoutCreateAtPreflight`), `CheckCopySwapShape` (PK usability, `REPLICA
-IDENTITY`, and the dependents RF-2 names), and `CheckCopySwapEnvironment`
+IDENTITY`, and the dependents RF-2 names), `CheckCopySwapTree` (the same checks for the root
+of a declarative partition tree, its shape judged across its partitions and its disk headroom
+sized over every partition, minting a target whose `Tree` reports true; no route calls it
+yet), and `CheckCopySwapEnvironment`
 (first the table owner's own `USAGE` and `CREATE` on the table's schema, which the shadow
 build runs as and an engine role's own grant does not cover, refused as a `PrivilegeError`
 naming the owner and the `GRANT` and pinned by
@@ -2326,7 +2358,10 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   `bigint` column, refused otherwise as `copy-and-swap-pk-unsupported`
   ([D4](copy-and-swap-design.md#d4--restrict-the-chunk-key-to-one-integer-family-primary-key))
   — and the schema change must not drop it or convert it through a `USING` expression. The PK
-  is simultaneously chunk key, conflict target, and resume watermark. *Source:* [low-level-design](low-level-design.md#table-shape-requirements-preconditions-to-even-start), Spirit.
+  is simultaneously chunk key, conflict target, and resume watermark. The shadow build and
+  the swap recheck the key against the proof's column and type (`RecheckCopySwapShape`,
+  `RecheckCopySwapTreeShape`), so a key renamed away after the proof, with another column
+  taking its name, is a proof mismatch. *Source:* [low-level-design](low-level-design.md#table-shape-requirements-preconditions-to-even-start), Spirit.
 - **RF-2** — No object the swap does not carry may depend on the table: no FKs referencing
   it, no triggers on it, no dependent **views**, no **publication** other than the engine's own
   publishing it (explicit, `FOR ALL TABLES`, or `FOR TABLES IN SCHEMA`), no **subscription**

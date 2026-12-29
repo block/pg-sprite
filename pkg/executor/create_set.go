@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -810,9 +809,9 @@ func runCreateSet(ctx context.Context, pool *pgxpool.Pool, cr preflight.Creation
 		// Redundant safety closer: after a successful Commit this returns
 		// the guaranteed ErrTxClosed, and on a failure path the server
 		// aborts the transaction with its session either way.
-		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer stop()
-		_ = tx.Rollback(cleanup)
+		// INV: LK-2 — bounded, so a stalled network cannot hold the caller
+		// past its stop.
+		_ = rollbackBounded(ctx, tx)
 	}()
 	// INV: LK-2 — budgets are applied inside this transaction regardless of
 	// the session defaults. SET LOCAL cannot use bind parameters.
@@ -920,7 +919,7 @@ func runCreateSet(ctx context.Context, pool *pgxpool.Pool, cr preflight.Creation
 		}
 	}
 	if preview {
-		if err := tx.Rollback(ctx); err != nil {
+		if err := rollbackBounded(ctx, tx); err != nil {
 			return nil, fmt.Errorf("roll back the create set preview: %w", err)
 		}
 		return ran, nil

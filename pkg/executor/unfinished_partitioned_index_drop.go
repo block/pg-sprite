@@ -102,7 +102,15 @@ func dropUnfinishedPartitionedIndex(ctx context.Context, pool *pgxpool.Pool, sch
 	if err != nil {
 		return BlockingIndexDrop{}, fmt.Errorf("begin the drop of %s: %w", ref.Sanitize(), err)
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer func() {
+		// Redundant safety closer: after a successful Commit this returns
+		// the guaranteed ErrTxClosed; on a failure path the server aborts
+		// the transaction with its session either way.
+		// INV: LK-2 — bounded, so a stalled network cannot hold the caller,
+		// and the tree's ACCESS EXCLUSIVE lock on a live session, past its
+		// stop.
+		_ = rollbackBounded(ctx, tx)
+	}()
 
 	// INV: LK-2 — the transaction-local budgets override every session
 	// default on the session that drops the index.
