@@ -4,8 +4,12 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/block/pg-sprite/internal/testutil"
 )
 
 // builtTree creates a tree with ddl, builds and commits the shadow tree of
@@ -17,7 +21,7 @@ func (f shadowTreeFixture) builtTree(t *testing.T, ddl, root string) shadowTree 
 	tx := f.begin(t)
 	var owner string
 	require.NoError(t, tx.QueryRow(t.Context(), `SELECT current_user`).Scan(&owner))
-	tree, err := buildShadowTree(t.Context(), tx, f.schema, root, owner)
+	tree, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, root), owner)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit(t.Context()))
 	return tree
@@ -110,4 +114,132 @@ func TestTreeDriftCheckRefusesAPartitionReattachedUnderAnotherBound(t *testing.T
 	assert.Equal(t, "the partition tree rooted at "+s+".orders changed since its shadow tree was built: "+
 		s+".orders_low now FOR VALUES FROM ('0') TO ('50'), was FOR VALUES FROM ('0') TO ('100'); "+
 		"pause partition maintenance on the tree, then run the schema change again with --restart, which builds a new shadow tree", detail)
+}
+
+// driftRemedy ends every partition-tree-drift detail.
+const driftRemedy = "pause partition maintenance on the tree, then run the schema change again with --restart, which builds a new shadow tree"
+
+// driftDetail is the detail of a refusal of the tree rooted at
+// schema.root for the one change drift.
+func driftDetail(schema, root, drift string) string {
+	return "the partition tree rooted at " + schema + "." + root + " changed since its shadow tree was built: " + drift + "; " + driftRemedy
+}
+
+// A partition detached, written to while it is out of the tree, and
+// attached again under the same bound keeps its OID, name, parent, and
+// bound, but the stream carried none of the writes made to it while it was
+// detached. Attaching it writes a new pg_inherits row, so the check names
+// the partition as changed.
+func TestTreeDriftCheckRefusesAPartitionReattachedUnderTheSameBound(t *testing.T) {
+	f := newShadowTreeFixture(t)
+	tree := f.builtTree(t, ordersTree, "orders")
+	f.exec(t, `ALTER TABLE %[1]s.orders DETACH PARTITION %[1]s.orders_low`)
+	f.exec(t, `INSERT INTO %s.orders_low (id, region) VALUES (52, 'us')`)
+	f.exec(t, `
+		ALTER TABLE %[1]s.orders ATTACH PARTITION %[1]s.orders_low
+			FOR VALUES FROM (0) TO (100)`)
+
+	detail := treeDriftDetail(t, f.checkDrift(t, tree))
+	assert.Equal(t, driftDetail(f.schema, "orders", f.schema+".orders_low detached and attached again under the same bound, or detaching"), detail)
+}
+
+// A partition renamed during the run is still the partition the shadow
+// tree pairs, under a name the swap would not find: the check names it.
+func TestTreeDriftCheckRefusesAPartitionRenamedDuringTheRun(t *testing.T) {
+	f := newShadowTreeFixture(t)
+	tree := f.builtTree(t, ordersTree, "orders")
+	f.exec(t, `ALTER TABLE %s.orders_low RENAME TO orders_small`)
+
+	detail := treeDriftDetail(t, f.checkDrift(t, tree))
+	assert.Equal(t, driftDetail(f.schema, "orders", f.schema+".orders_low renamed to orders_small"), detail)
+}
+
+// A partition moved to another schema stays in the tree but outside the
+// schema its shadow partition and the swap's renames live in.
+func TestTreeDriftCheckRefusesAPartitionMovedToAnotherSchema(t *testing.T) {
+	f := newShadowTreeFixture(t)
+	tree := f.builtTree(t, ordersTree, "orders")
+	other := testutil.NewSchema(t, f.pool)
+	f.exec(t, `ALTER TABLE %s.orders_low SET SCHEMA `+pgx.Identifier{other}.Sanitize())
+
+	detail := treeDriftDetail(t, f.checkDrift(t, tree))
+	assert.Equal(t, driftDetail(f.schema, "orders", f.schema+".orders_low moved to schema "+other), detail)
+}
+
+// shipmentsTree has two sub-partitioned partitions listing the same
+// regions, so a leaf can move from one to the other under the same bound.
+const shipmentsTree = `
+	CREATE TABLE %[1]s.shipments (
+		id bigint NOT NULL,
+		region text NOT NULL,
+		PRIMARY KEY (id, region)
+	) PARTITION BY RANGE (id);
+	CREATE TABLE %[1]s.shipments_low PARTITION OF %[1]s.shipments
+		FOR VALUES FROM (0) TO (100)
+		PARTITION BY LIST (region);
+	CREATE TABLE %[1]s.shipments_high PARTITION OF %[1]s.shipments
+		FOR VALUES FROM (100) TO (200)
+		PARTITION BY LIST (region);
+	CREATE TABLE %[1]s.shipments_low_eu PARTITION OF %[1]s.shipments_low
+		FOR VALUES IN ('eu')`
+
+// A leaf moved to another parent under the same bound now holds that
+// parent's key range, not the rows its shadow partition admits.
+func TestTreeDriftCheckRefusesAPartitionMovedToAnotherParent(t *testing.T) {
+	f := newShadowTreeFixture(t)
+	tree := f.builtTree(t, shipmentsTree, "shipments")
+	f.exec(t, `ALTER TABLE %[1]s.shipments_low DETACH PARTITION %[1]s.shipments_low_eu`)
+	f.exec(t, `
+		ALTER TABLE %[1]s.shipments_high ATTACH PARTITION %[1]s.shipments_low_eu
+			FOR VALUES IN ('eu')`)
+
+	detail := treeDriftDetail(t, f.checkDrift(t, tree))
+	assert.Equal(t, driftDetail(f.schema, "shipments", f.schema+".shipments_low_eu now under shipments_high, was under shipments_low"), detail)
+}
+
+// readingsTree sub-partitions readings_low by a function of the key that
+// lives in the fixture schema, outside pg_catalog, so the build records
+// the key with the function schema-qualified.
+const readingsTree = `
+	CREATE FUNCTION %[1]s.bucket(id bigint) RETURNS bigint
+		LANGUAGE sql IMMUTABLE
+		AS 'SELECT id / 10';
+	CREATE TABLE %[1]s.readings (
+		id bigint NOT NULL,
+		note text
+	) PARTITION BY RANGE (id);
+	CREATE TABLE %[1]s.readings_low PARTITION OF %[1]s.readings
+		FOR VALUES FROM (0) TO (1000)
+		PARTITION BY RANGE (%[1]s.bucket(id));
+	CREATE TABLE %[1]s.readings_low_a PARTITION OF %[1]s.readings_low
+		FOR VALUES FROM (0) TO (50)`
+
+// A check run with the function's schema on the caller's search_path reads
+// the same key the build recorded: the check reads under the catalog alone,
+// so the function prints schema-qualified both times and the unchanged tree
+// passes. The caller's search_path is its own again afterwards.
+func TestTreeDriftCheckReadsKeysAsTheBuildDidWhateverTheCallersSearchPath(t *testing.T) {
+	f := newShadowTreeFixture(t)
+	tree := f.builtTree(t, readingsTree, "readings")
+	tx := f.begin(t)
+	_, err := tx.Exec(t.Context(), "SET LOCAL search_path = "+pgx.Identifier{f.schema}.Sanitize())
+	require.NoError(t, err)
+
+	require.NoError(t, checkTreeDrift(t.Context(), tx, tree))
+	var path string
+	require.NoError(t, tx.QueryRow(t.Context(), "SHOW search_path").Scan(&path))
+	assert.Equal(t, f.schema, path)
+}
+
+// Renaming the function a sub-partition's key calls changes the key the
+// catalog prints for it, so the check names the partition's key as
+// changed, both renderings qualified by the function's schema.
+func TestTreeDriftCheckRefusesAPartitionWhoseKeyChanged(t *testing.T) {
+	f := newShadowTreeFixture(t)
+	tree := f.builtTree(t, readingsTree, "readings")
+	f.exec(t, `ALTER FUNCTION %s.bucket(bigint) RENAME TO bucket_v2`)
+
+	detail := treeDriftDetail(t, f.checkDrift(t, tree))
+	s := f.schema
+	assert.Equal(t, driftDetail(s, "readings", s+`.readings_low now partitioned by "RANGE (`+s+`.bucket_v2(id))", was by "RANGE (`+s+`.bucket(id))"`), detail)
 }

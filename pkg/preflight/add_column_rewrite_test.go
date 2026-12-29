@@ -43,24 +43,36 @@ func TestProbeTableErrorNamesTheFix(t *testing.T) {
 // fakeProbeTx answers a probe's statements by their leading keyword: a
 // statement with an entry in fail returns that error, and every statement
 // is recorded in order. A query whose position among the queries has an
-// entry in failQuery returns that error; any other scans as zero values.
+// entry in failQuery returns that error; any other scans as zero values,
+// except that the read of a stored default answers safeDefault for
+// whether it is safe to evaluate.
 type fakeProbeTx struct {
 	pgx.Tx
-	fail      map[string]error
-	failQuery map[int]error
-	ran       []string
-	queries   int
+	fail        map[string]error
+	failQuery   map[int]error
+	safeDefault bool
+	ran         []string
+	queries     int
 }
 
-// fakeRow scans as zero values, or returns err.
-type fakeRow struct{ err error }
+// fakeRow scans as zero values, or returns err. A row with safe set scans
+// it into the second of its destinations, as the stored-default read's.
+type fakeRow struct {
+	err  error
+	safe bool
+}
 
-func (r fakeRow) Scan(...any) error { return r.err }
+func (r fakeRow) Scan(dest ...any) error {
+	if r.err == nil && r.safe {
+		*dest[1].(*bool) = true
+	}
+	return r.err
+}
 
 func (f *fakeProbeTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 	f.ran = append(f.ran, sql)
 	f.queries++
-	return fakeRow{err: f.failQuery[f.queries-1]}
+	return fakeRow{err: f.failQuery[f.queries-1], safe: sql == defaultSafeToEvaluateQuery && f.safeDefault}
 }
 
 func (f *fakeProbeTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
@@ -77,6 +89,12 @@ const (
 	createProbe   = "CREATE TEMPORARY TABLE"
 	rollbackProbe = "ROLLBACK TO SAVEPOINT pgsprite_probe"
 )
+
+// noteProbe is the probe for adding a plain text column named note.
+var noteProbe = statement.AddColumnProbe{
+	SQL:      "ALTER TABLE pg_temp.probe ADD COLUMN note text",
+	StoreSQL: "ALTER TABLE pg_temp.probe ADD COLUMN note text",
+}
 
 // A catalog lock the probe table's creation cannot take at once proves
 // nothing about the column: the savepoint is rolled back so the
@@ -130,7 +148,7 @@ func TestCreateProbeTableOnAReadOnlyServerIsUnavailable(t *testing.T) {
 func TestProveAddColumnIsUnprovenWhenTheProbeTableIsLocked(t *testing.T) {
 	tx := &fakeProbeTx{fail: map[string]error{createProbe: &pgconn.PgError{Code: sqlstateLockNotAvailable}}}
 
-	proof, err := proveAddColumn(t.Context(), tx, "probe", "note", "ALTER TABLE pg_temp.probe ADD COLUMN note text")
+	proof, err := proveAddColumn(t.Context(), tx, "probe", "note", noteProbe)
 
 	require.NoError(t, err)
 	assert.Equal(t, statement.AddColumnUnproven, proof)
@@ -148,12 +166,51 @@ func TestProbeFillsNullFailsWhenTheProbeTableIsLocked(t *testing.T) {
 }
 
 // The probe reads the probe table's catalog rows before and after the
-// ALTER, by query position below.
+// ALTER, by query position below. The add-column proof reads the stored
+// default first, so each of the probe's reads is one position later
+// there.
 const (
 	readBefore = iota
 	readAfter
 	readRunsUserCode
 )
+
+// A default that is not safe to evaluate is never put in the probe's
+// ALTER: only its store and the type-alone probe run, and with a type
+// that adds in place the column is reported as not probed.
+func TestProveAddColumnNeverEvaluatesAnUnsafeDefault(t *testing.T) {
+	tx := &fakeProbeTx{}
+
+	proof, err := proveAddColumn(t.Context(), tx, "probe", "note", secretProbe)
+
+	require.NoError(t, err)
+	assert.Equal(t, statement.AddColumnDefaultNotProbed, proof)
+	assert.Contains(t, tx.ran, secretProbe.StoreSQL)
+	assert.NotContains(t, tx.ran, secretProbe.SQL)
+}
+
+// secretProbe is the probe for a text column whose default reads a
+// setting.
+var secretProbe = statement.AddColumnProbe{
+	SQL:        "ALTER TABLE pg_temp.probe ADD COLUMN note text DEFAULT current_setting('app.secret')",
+	StoreSQL:   "ALTER TABLE pg_temp.probe ADD COLUMN note text DEFAULT CASE WHEN pg_catalog.random() >= 0 THEN NULL::text END, ALTER COLUMN note SET DEFAULT current_setting('app.secret')",
+	HasDefault: true,
+}
+
+// A catalog lock the read of the stored default cannot take at once
+// proves nothing either: the savepoint is rolled back and the column is
+// unproven, and the probe never runs.
+func TestStoredDefaultReadOnACatalogLockIsUnproven(t *testing.T) {
+	server := &pgconn.PgError{Code: sqlstateLockNotAvailable, Message: "canceling statement due to lock timeout"}
+	tx := &fakeProbeTx{failQuery: map[int]error{0: server}}
+
+	proof, err := proveAddColumn(t.Context(), tx, "probe", "note", noteProbe)
+
+	require.NoError(t, err)
+	assert.Equal(t, statement.AddColumnUnproven, proof)
+	assert.Equal(t, rollbackProbe, tx.ran[len(tx.ran)-1])
+	assert.Equal(t, 1, tx.queries, "the probe ran after the lock")
+}
 
 // A catalog lock that a read around the probe's ALTER cannot take at once
 // proves nothing about the column either: the savepoint is rolled back so
@@ -178,8 +235,8 @@ func TestProbeReadOnACatalogLockRollsBackAndIsUnproven(t *testing.T) {
 			assert.ErrorIs(t, err, error(server))
 			assert.Equal(t, rollbackProbe, tx.ran[len(tx.ran)-1])
 
-			tx = &fakeProbeTx{failQuery: map[int]error{read: server}}
-			proof, err := proveAddColumn(t.Context(), tx, "probe", "note", "ALTER TABLE pg_temp.probe ADD COLUMN note text")
+			tx = &fakeProbeTx{failQuery: map[int]error{read + 1: server}, safeDefault: true}
+			proof, err := proveAddColumn(t.Context(), tx, "probe", "note", noteProbe)
 			require.NoError(t, err)
 			assert.Equal(t, statement.AddColumnUnproven, proof)
 		})

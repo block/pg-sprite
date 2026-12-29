@@ -20,10 +20,13 @@ var ErrNotPartitionTree = errors.New("not the root of a partition tree")
 // every rule a plain table is, judged across its partitions (see
 // gatherCopySwapPartitionFacts), less the one cause that names it a
 // partitioned table, and to one a plain table has no part in: no more leaf
-// partitions than env.MaxPartitions. The disk check sizes the whole tree. A partition,
-// a member of an inheritance tree, and a root with any other cause are
-// refused as CheckCopySwapShape refuses them; a table in no tree is
-// ErrNotPartitionTree.
+// partitions than env.MaxPartitions. The disk check sizes the whole tree.
+// The statistics-access check reads the root's own extended statistics: a
+// partition's own statistics object is one the shadow tree does not carry,
+// so the shadow build refuses the tree for it before creating anything.
+// A partition, a member of an inheritance tree, and a root with any other
+// cause are refused as CheckCopySwapShape refuses them; a table in no tree
+// is ErrNotPartitionTree.
 func CheckCopySwapTree(ctx context.Context, pool *pgxpool.Pool, schema, table string, env CopySwapEnvironment) (CopySwapTarget, error) {
 	role, err := CheckPrivileges(ctx, pool, schema, table, Requirement{Tier: TierCopyAndSwap, LogicalDecoding: env.LogicalDecoding})
 	if err != nil {
@@ -52,10 +55,11 @@ func CheckCopySwapTree(ctx context.Context, pool *pgxpool.Pool, schema, table st
 
 // RecheckCopySwapTreeShape is RecheckCopySwapShape for a proof
 // CheckCopySwapTree minted: inside the caller's transaction it re-reads the
-// root's shape facts and refuses the root when its OID changed, or when it
+// root's shape facts and refuses the root when its OID changed, when it
 // now has a shape cause the tree check refuses, more leaves than the
-// ceiling it was admitted under included. A plain table's proof is
-// ErrCopySwapProofMismatch: RecheckCopySwapShape rechecks it.
+// ceiling it was admitted under included, or when its primary key is no
+// longer the proof's. A plain table's proof is ErrCopySwapProofMismatch:
+// RecheckCopySwapShape rechecks it.
 func RecheckCopySwapTreeShape(ctx context.Context, tx pgx.Tx, target CopySwapTarget) error {
 	if !target.tree {
 		return fmt.Errorf("%w: %s is not the root of a partition tree", ErrCopySwapProofMismatch, qualifiedName(target.schema, target.table))
@@ -67,7 +71,22 @@ func RecheckCopySwapTreeShape(ctx context.Context, tx pgx.Tx, target CopySwapTar
 	if facts.oid != target.oid {
 		return fmt.Errorf("%w: relation OID changed from %d to %d", ErrCopySwapProofMismatch, target.oid, facts.oid)
 	}
-	return copySwapTreeShapeError(facts, target.table, target.maxPartitions)
+	if err := copySwapTreeShapeError(facts, target.table, target.maxPartitions); err != nil {
+		return err
+	}
+	return requireProvenKey(facts, target)
+}
+
+// AdmitLeafCount refuses, as RecheckCopySwapTreeShape does, a tree of more
+// leaves than the ceiling the proof was admitted under. A recheck counts
+// the leaves in one read and a shadow build lists them in another, so the
+// build holds the list it is about to mirror to the ceiling too: a
+// partition attached between the two reads cannot carry the tree past it.
+func (t CopySwapTarget) AdmitLeafCount(leaves int64) error {
+	if cause, refused := refusePartitionCount(leaves, t.maxPartitions); refused {
+		return shapeErrorFrom(copySwapShapeFacts{}, []CopySwapShapeCause{cause})
+	}
+	return nil
 }
 
 // copySwapTreeShapeError decides a tree target: a table in no tree is

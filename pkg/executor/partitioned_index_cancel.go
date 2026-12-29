@@ -205,6 +205,20 @@ func (f *partitionedIndexFlow) cancelCleanup(ctx context.Context, stopErr, calle
 // nothing to remove or report. A failed read of the catalog leaves every
 // index to the proof, which reports each it cannot find.
 func (f *partitionedIndexFlow) presentCancelRoots(ctx context.Context) []relationFacts {
+	roots := f.openOnlyIndexes()
+	present, err := f.presentRoots(ctx, roots)
+	if err != nil {
+		return roots
+	}
+	return slices.DeleteFunc(roots, func(r relationFacts) bool { return !present[r.oid] })
+}
+
+// openOnlyIndexes is the build's ON ONLY indexes not yet attached, as far as
+// the run knows them: the parent's once the build created or resumed it,
+// falling back to the one it created when it stopped before reading it
+// back, then every sub-partitioned partition's index the walk is inside,
+// outermost first.
+func (f *partitionedIndexFlow) openOnlyIndexes() []relationFacts {
 	parent := f.parent
 	if parent.oid == 0 {
 		parent = f.createdParent
@@ -213,10 +227,5 @@ func (f *partitionedIndexFlow) presentCancelRoots(ctx context.Context) []relatio
 	if parent.oid != 0 {
 		roots = append(roots, parent)
 	}
-	roots = append(roots, f.openSubIndexes...)
-	present, err := f.presentRoots(ctx, roots)
-	if err != nil {
-		return roots
-	}
-	return slices.DeleteFunc(roots, func(r relationFacts) bool { return !present[r.oid] })
+	return append(roots, f.openSubIndexes...)
 }

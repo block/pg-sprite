@@ -24,6 +24,11 @@ type partitionedIndexFlow struct {
 	sql     string
 	req     partitionedIndexRequest
 	target  indexTarget
+	// lockSchema and lockTable name the table whose advisory lock the run
+	// holds, which a drop after a stop proves held: the build's own table,
+	// or the parent of the online attach the build is a step of.
+	lockSchema string
+	lockTable  string
 
 	// parent is the parent's index as the catalog reads it once it exists.
 	parent relationFacts
@@ -61,23 +66,38 @@ type partitionedIndexFlow struct {
 }
 
 // runPartitionedIndex is the build's body, run under the context the table lock
-// is bound to, with a unique build's data-fault unwind on that same context.
-// It is the build as a step of another run that holds the lock (the online
-// attach); BuildPartitionedIndex runs the flow itself and its unwind on the
-// capped cleanup context of runUnderParentLockThen (afterStop).
+// is bound to. It is the build as a step of another run that holds the lock
+// (the online attach), so it cleans nothing up itself: a stop comes back as a
+// *partitionedIndexStepStop, and that run's own stopCleanup hands it to the
+// build's afterStop on the capped cleanup context of runUnderParentLockThen,
+// as BuildPartitionedIndex does for the flow it runs itself.
 func runPartitionedIndex(ctx context.Context, pool *pgxpool.Pool, req partitionedIndexRequest, sql string, b ConcurrentBudget, tracker *progress.Tracker, runStep int) (PartitionedIndexReport, error) {
 	f := newPartitionedIndexFlow(pool, req, sql, b, tracker, runStep)
-	err := f.run(ctx)
-	if err != nil {
-		err = f.unwindUniqueDataFault(ctx, err, nil)
+	if err := f.run(ctx); err != nil {
+		return f.rep, &partitionedIndexStepStop{flow: f, err: err}
 	}
-	return f.rep, err
+	return f.rep, nil
 }
+
+// partitionedIndexStepStop is the error of a partitioned index build run as a
+// step of another run (runPartitionedIndex). It reads and matches as the
+// build's own error, and carries the stopped flow, so the run that holds the
+// table lock can clean up after the build (afterStop) and name what a lost
+// lock left (withLockLostLeftovers) with the build's own facts.
+type partitionedIndexStepStop struct {
+	flow *partitionedIndexFlow
+	err  error
+}
+
+func (e *partitionedIndexStepStop) Error() string { return e.err.Error() }
+
+func (e *partitionedIndexStepStop) Unwrap() error { return e.err }
 
 // newPartitionedIndexFlow is a run of the build that has done nothing yet.
 func newPartitionedIndexFlow(pool *pgxpool.Pool, req partitionedIndexRequest, sql string, b ConcurrentBudget, tracker *progress.Tracker, runStep int) *partitionedIndexFlow {
 	return &partitionedIndexFlow{
 		tx: briefTx{pool: pool}, pool: pool, budget: b, tracker: tracker, sql: sql, req: req, runStep: runStep,
+		lockSchema: req.schema, lockTable: req.table,
 		seen: map[uint32]struct{}{},
 		rep:  PartitionedIndexReport{Schema: req.schema, Index: req.index},
 	}
