@@ -22,6 +22,13 @@ import (
 // Leaves as the build paired it. A source tree whose partitions changed
 // since the build is CausePartitionTreeDrift. A plain table's proof is
 // preflight.ErrNotPartitionTree.
+//
+// Leaves are paired by name, parent, bound, and key, and each reports the
+// source leaf's OID as the catalog lists it now, not the OID the build
+// paired: a source partition dropped and created again under the same name
+// and bound since the build pairs with the old shadow leaf. The caller
+// that resumes a tree compares each leaf's SourceOID and ShadowOID with
+// the ones its build recorded before it continues a copy into that leaf.
 func InspectShadowTree(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, st statement.Statement, opts Options) (BuiltShadow, error) {
 	if !target.Tree() {
 		return BuiltShadow{}, fmt.Errorf("%w: %s.%s, whose shadow InspectShadow inspects", preflight.ErrNotPartitionTree, target.Schema(), target.Table())
@@ -53,7 +60,10 @@ func resolveInspectedShadow(ctx context.Context, tx pgx.Tx, target preflight.Cop
 // source holds rows under the wrong bounds, so anything that does not pair
 // refuses the resume, CausePartitionTreeDrift, whichever side changed:
 // either way the run starts over with a new shadow tree. Every relation of
-// the shadow tree must be owned by owner. The bounds and keys are read on
+// the shadow tree must be owned by owner, and every shadow partition must
+// grant what its source partition grants now (requirePartitionGrants), as
+// the build required, so a grant or revoke on a partition since the build
+// is refused rather than carried to the swap. The bounds and keys are read on
 // the catalog's search_path alone, as the build read them; the session's
 // search_path is set again after.
 func inspectShadowTree(ctx context.Context, tx pgx.Tx, target preflight.CopySwapTarget, shadowRootOID uint32, owner string) (shadowTree, error) {
@@ -65,7 +75,10 @@ func inspectShadowTree(ctx context.Context, tx pgx.Tx, target preflight.CopySwap
 	if err != nil {
 		return shadowTree{}, err
 	}
-	shadows, err := readTreePartitions(ctx, tx, schema, shadowRootOID)
+	// The shadow side is listed without readTreePartitions' refusals: a
+	// partition attached to the shadow root by hand, from another schema or
+	// of another kind, is drift the pairing names, not an engine fault.
+	shadows, err := listTreePartitions(ctx, tx, schema, shadowRootOID)
 	if err != nil {
 		return shadowTree{}, err
 	}
@@ -77,6 +90,9 @@ func inspectShadowTree(ctx context.Context, tx pgx.Tx, target preflight.CopySwap
 			schema, root, strings.Join(unpaired, "; "))
 	}
 	if err := requireTreeOwner(ctx, tx, schema, shadowRootOID, owner); err != nil {
+		return shadowTree{}, err
+	}
+	if err := requirePartitionGrants(ctx, tx, tree); err != nil {
 		return shadowTree{}, err
 	}
 	if err := setSearchPath(ctx, tx, schema); err != nil {
@@ -102,42 +118,114 @@ func resolveDroppableShadow(ctx context.Context, tx pgx.Tx, target provenTable) 
 
 // requireDroppableShadowTree refuses, CauseForeignRelation, to drop the
 // shadow root shadowRootOID while any relation under it, at any depth, is
-// not a shadow this engine created: one that does not wear a shadow's name
-// (isShadowName) or is owned by another role than the proof's owner.
-// Dropping the root drops every partition under it, so a table attached to
-// it by hand would go with it. The source tree is not consulted: a discard
-// may run after the source is gone.
+// not a shadow this engine created: one outside the proof's schema, one
+// that does not wear a shadow's name (isShadowName), one owned by another
+// role than the proof's owner, or one attached by another transaction than
+// the one that attached the rest. The build attaches every shadow
+// partition in its one transaction, so a table attached to the shadow root
+// by hand later stands out by its pg_inherits row even when it wears a
+// shadow's name. Dropping the root drops every partition under it, so a
+// table attached to it by hand would go with it. The shadow root is locked
+// ACCESS EXCLUSIVE, as the DROP would lock it, before the tree is read, so
+// no ATTACH can land between the read and the drop. The source tree is not
+// consulted: a discard may run after the source is gone.
 func requireDroppableShadowTree(ctx context.Context, tx pgx.Tx, target provenTable, shadowRootOID uint32) error {
 	schema, owner := target.Schema(), target.OwnerRole()
-	// INV: CO-9 — every catalog name is qualified, so a planted overload in a
-	// searched schema cannot answer this read.
-	rows, err := tx.Query(ctx, `
-		SELECT c.relname::pg_catalog.text, pg_catalog.pg_get_userbyid(c.relowner)
-		  FROM pg_catalog.pg_partition_tree($1::pg_catalog.oid::pg_catalog.regclass) t
-		  JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) t.relid
-		 WHERE t.level OPERATOR(pg_catalog.>) 0
-		 ORDER BY c.relname`, shadowRootOID)
+	shadowRoot := pgx.Identifier{schema, ShadowName(schema, target.Table())}.Sanitize()
+	if _, err := tx.Exec(ctx, "LOCK TABLE "+shadowRoot+" IN ACCESS EXCLUSIVE MODE"); err != nil {
+		return fmt.Errorf("lock shadow root %s: %w", shadowRoot, err)
+	}
+	partitions, err := readShadowTreeMembers(ctx, tx, schema, shadowRootOID)
 	if err != nil {
-		return fmt.Errorf("read the partitions of the shadow tree in %s: %w", schema, err)
+		return err
 	}
-	defer rows.Close()
-	var foreign []string
-	for rows.Next() {
-		var name, relOwner string
-		if err := rows.Scan(&name, &relOwner); err != nil {
-			return fmt.Errorf("read the partitions of the shadow tree in %s: %w", schema, err)
-		}
-		if !isShadowName(name) || relOwner != owner {
-			foreign = append(foreign, fmt.Sprintf("%s owned by %s", name, relOwner))
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("read the partitions of the shadow tree in %s: %w", schema, err)
-	}
-	if len(foreign) > 0 {
+	built := shadowTreeMember{namespace: schema, owner: owner, attachment: commonAttachment(partitions)}
+	if foreign := foreignShadowMembers(built, partitions); len(foreign) > 0 {
 		// INV: ST-5
 		return refuse(CauseForeignRelation, nil, "the shadow tree in %s holds partitions this engine did not create, which dropping it would drop: %s",
 			schema, strings.Join(foreign, ", "))
 	}
 	return nil
+}
+
+// shadowTreeMember is one relation under a shadow root, as the drop's
+// check reads it.
+type shadowTreeMember struct {
+	name, namespace, owner string
+	// attachment is the xmin of the relation's pg_inherits row: the
+	// transaction that attached it to its parent.
+	attachment string
+}
+
+// readShadowTreeMembers lists every relation under the shadow root, at any
+// depth, with its schema, owner, and attaching transaction.
+func readShadowTreeMembers(ctx context.Context, tx pgx.Tx, schema string, shadowRootOID uint32) ([]shadowTreeMember, error) {
+	// INV: CO-9 — every catalog name is qualified, so a planted overload in a
+	// searched schema cannot answer this read.
+	rows, err := tx.Query(ctx, `
+		SELECT c.relname::pg_catalog.text, n.nspname::pg_catalog.text,
+		       pg_catalog.pg_get_userbyid(c.relowner), ih.xmin::pg_catalog.text
+		  FROM pg_catalog.pg_partition_tree($1::pg_catalog.oid::pg_catalog.regclass) t
+		  JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) t.relid
+		  JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+		  JOIN pg_catalog.pg_inherits ih ON ih.inhrelid OPERATOR(pg_catalog.=) c.oid
+		   AND ih.inhparent OPERATOR(pg_catalog.=) t.parentrelid
+		 WHERE t.level OPERATOR(pg_catalog.>) 0
+		 ORDER BY c.relname`, shadowRootOID)
+	if err != nil {
+		return nil, fmt.Errorf("read the partitions of the shadow tree in %s: %w", schema, err)
+	}
+	members, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (shadowTreeMember, error) {
+		var m shadowTreeMember
+		err := row.Scan(&m.name, &m.namespace, &m.owner, &m.attachment)
+		return m, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read the partitions of the shadow tree in %s: %w", schema, err)
+	}
+	return members, nil
+}
+
+// foreignShadowMembers names each member the build did not create: one
+// that does not wear a shadow's name, or differs from built, the schema,
+// owner, and attaching transaction every member the build created shares.
+func foreignShadowMembers(built shadowTreeMember, members []shadowTreeMember) []string {
+	var foreign []string
+	for _, m := range members {
+		if !m.createdLike(built) {
+			foreign = append(foreign, fmt.Sprintf("%s.%s owned by %s", m.namespace, m.name, m.owner))
+		}
+	}
+	return foreign
+}
+
+// createdLike reports whether the member wears a shadow's name and shares
+// built's schema, owner, and attaching transaction.
+func (m shadowTreeMember) createdLike(built shadowTreeMember) bool {
+	return isShadowName(m.name) && m.namespace == built.namespace && m.owner == built.owner && m.attachment == built.attachment
+}
+
+// commonAttachment is the attaching transaction most members share. With
+// two attachments equally common, the build's cannot be told apart, and
+// every member then counts as foreign to some other: it returns "", which
+// matches none.
+func commonAttachment(members []shadowTreeMember) string {
+	counts := make(map[string]int, 1)
+	for _, m := range members {
+		counts[m.attachment]++
+	}
+	var common string
+	best, tied := 0, false
+	for attachment, n := range counts {
+		switch {
+		case n > best:
+			common, best, tied = attachment, n, false
+		case n == best:
+			tied = true
+		}
+	}
+	if tied {
+		return ""
+	}
+	return common
 }
