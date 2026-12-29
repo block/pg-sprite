@@ -12,6 +12,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/checksum"
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/progress"
 )
 
@@ -253,9 +254,16 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 //
 // The caller holds the per-table lock (LK-1) and passes the CutoverReady
 // the gate minted; a zero proof is refused before any connection opens.
+//
+// A partition tree's CutoverReady, which GateCutoverTree mints, is refused
+// as preflight.ErrCopySwapProofMismatch before anything runs: the tree's
+// swap is not this one.
 func Cutover(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, ready CutoverReady, drain DrainFunc, opts CutoverOptions) (SwappedTable, error) {
 	if err := opts.validate(); err != nil {
 		return SwappedTable{}, err
+	}
+	if ready.built.target.Tree() {
+		return SwappedTable{}, fmt.Errorf("%w: %s.%s is the root of a partition tree, whose swap Cutover does not make", preflight.ErrCopySwapProofMismatch, ready.built.Schema(), ready.built.SourceTable())
 	}
 	if err := checkCutoverProofs(ready.built, ready.verified); err != nil {
 		return SwappedTable{}, err

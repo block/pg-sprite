@@ -30,7 +30,7 @@ import (
 // beside it (readTreeAsBuilt).
 func checkTreeDrift(ctx context.Context, tx pgx.Tx, tree shadowTree) error {
 	// INV: ST-6
-	now, err := readTreeAsBuilt(ctx, tx, tree)
+	now, err := readTreeAsBuilt(ctx, tx, tree.schema, tree.rootOID)
 	if err != nil {
 		return err
 	}
@@ -63,17 +63,17 @@ func checkTreeDrift(ctx context.Context, tx pgx.Tx, tree shadowTree) error {
 		tree.schema, tree.root, strings.Join(drift, "; "))
 }
 
-// readTreeAsBuilt lists tree's partitions with the catalog alone on the
-// search_path, as the build recorded them, so a function outside the
-// catalog in a key prints schema-qualified in both. It reads in a savepoint
-// it rolls back, which undoes its SET LOCAL and leaves the caller's
-// search_path as it was.
-func readTreeAsBuilt(ctx context.Context, tx pgx.Tx, tree shadowTree) ([]treePartition, error) {
+// readTreeAsBuilt lists the partitions under rootOID with the catalog alone
+// on the search_path, as the build recorded them, so a function outside
+// the catalog in a key prints schema-qualified in both. It reads in a
+// savepoint it rolls back, which undoes its SET LOCAL and leaves the
+// caller's search_path as it was.
+func readTreeAsBuilt(ctx context.Context, tx pgx.Tx, schema string, rootOID uint32) ([]treePartition, error) {
 	savepoint, err := tx.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("open the partition tree drift check's savepoint: %w", err)
 	}
-	partitions, err := listUnderCatalogPath(ctx, savepoint, tree)
+	partitions, err := listUnderCatalogPath(ctx, savepoint, schema, rootOID)
 	if rollbackErr := savepoint.Rollback(ctx); rollbackErr != nil {
 		return nil, fmt.Errorf("roll back the partition tree drift check's savepoint: %w", rollbackErr)
 	}
@@ -81,12 +81,12 @@ func readTreeAsBuilt(ctx context.Context, tx pgx.Tx, tree shadowTree) ([]treePar
 }
 
 // listUnderCatalogPath sets the catalog alone as tx's search_path and
-// lists tree's partitions.
-func listUnderCatalogPath(ctx context.Context, tx pgx.Tx, tree shadowTree) ([]treePartition, error) {
+// lists the partitions under rootOID.
+func listUnderCatalogPath(ctx context.Context, tx pgx.Tx, schema string, rootOID uint32) ([]treePartition, error) {
 	if _, err := tx.Exec(ctx, dbconn.LocalSearchPath("pg_catalog")); err != nil {
 		return nil, fmt.Errorf("set partition tree drift search_path: %w", err)
 	}
-	return listTreePartitions(ctx, tx, tree.schema, tree.rootOID)
+	return listTreePartitions(ctx, tx, schema, rootOID)
 }
 
 // partitionChange describes how a partition the shadow tree pairs now

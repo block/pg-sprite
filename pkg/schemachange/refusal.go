@@ -116,8 +116,8 @@ const (
 	// pairs now has another name, schema, parent, bound, or partition key.
 	// Partition maintenance is DDL, which logical decoding does not carry,
 	// so neither the stream nor the copy sees the rows it moved. A resume's
-	// inspection also raises it when the shadow tree no longer pairs with
-	// the source tree, whichever side changed.
+	// inspection and a tree's cutover gate also raise it when the shadow
+	// tree no longer pairs with the source tree, whichever side changed.
 	CausePartitionTreeDrift RefusalCause = "partition-tree-drift"
 	// CauseCutoverUnverified means the cutover gate was handed no usable
 	// data-equality proof (CO-1): the built-shadow proof or the verified
@@ -125,6 +125,12 @@ const (
 	// verified watermark does not cover the whole key space, or the proof
 	// leaves more keys for the swap than a pass may leave.
 	CauseCutoverUnverified RefusalCause = "cutover-unverified"
+	// CauseCutoverCarryExceeded means a partition tree's verified leaf
+	// proofs, each within the keys one pass may leave for the swap to
+	// compare, leave more than that between them (CO-1): the swap compares
+	// every leaf's under one lock. It is write load on the leaves, and a
+	// later verification, once those keys settle, carries fewer.
+	CauseCutoverCarryExceeded RefusalCause = "cutover-carry-exceeded"
 	// CauseCutoverUndrained means the cutover was handed a verified shadow
 	// proof a live pass minted — the shadow equal to the source as of a
 	// position the stream had reached, with every change since still in
@@ -380,6 +386,7 @@ func RefusalCauses() []RefusalCause {
 		CauseShadowPartitionLocal,
 		CausePartitionTreeDrift,
 		CauseCutoverUnverified,
+		CauseCutoverCarryExceeded,
 		CauseCutoverUndrained,
 		CauseCutoverUnfenced,
 		CauseDrainDeferred,
@@ -436,7 +443,7 @@ func (c RefusalCause) Invariant() string {
 	case CauseShadowOwner, CauseForeignRelation, CauseGrantsDiffer, CauseIdentityHandoff,
 		CauseSchemaDrift, CauseFidelityDrift, CauseIndexInvalid, CauseNameTaken, CauseShadowPartitionLocal:
 		return "ST-5"
-	case CauseCutoverUnverified, CauseCutoverUndrained, CauseCutoverUnfenced, CauseCarriedDiverged:
+	case CauseCutoverUnverified, CauseCutoverCarryExceeded, CauseCutoverUndrained, CauseCutoverUnfenced, CauseCarriedDiverged:
 		return "CO-1"
 	case CauseDrainDeferred:
 		return "CO-6"
@@ -479,7 +486,7 @@ func (c RefusalCause) Class() refusal.Class {
 		CauseNameTaken, CauseOutcomeAmbiguous, CauseCutoverUnfenced, CauseShadowUnrecorded,
 		CauseResumeShadowGone, CauseResumeSourceChanged, CauseResumeSlotForeign, CauseResumePublicationForeign, CauseResumeSlotHeld, CauseResumeSlotBacklog,
 		CauseRestartSwapCommitted, CauseCopyConversionDrift, CauseFinishAdmissionStale,
-		CauseResumeModeMismatch, CausePartitionTreeDrift:
+		CauseResumeModeMismatch, CausePartitionTreeDrift, CauseCutoverCarryExceeded:
 		return refusal.ClassEnvironmental
 	case CauseStatementConversion, CauseStatementReadd, CauseStatementNewColumn, CauseStatementNewSequence, CauseShadowPartitionLocal:
 		return refusal.ClassCapabilityBoundary

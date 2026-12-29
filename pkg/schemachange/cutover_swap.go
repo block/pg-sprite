@@ -159,10 +159,11 @@ func swapInTx(ctx context.Context, tx pgx.Tx, lock *dbconn.TableLockSession, rea
 	// The pairing the swap renames by is the one read under this lock, not
 	// the gate's earlier read: the checklist refuses any drift in between,
 	// so when it passes the two agree, and the lock makes this one final.
-	fresh, err := gateCutoverTx(ctx, tx, built, ready.verified)
+	fresh, err := gateCutoverTx(ctx, tx, built)
 	if err != nil {
 		return SwappedTable{}, err
 	}
+	fresh.verified = ready.verified
 	// The keys a live pass could not judge are compared here, where
 	// nothing can change them: after the drain, on the relations the
 	// checklist just confirmed, before any name moves.
