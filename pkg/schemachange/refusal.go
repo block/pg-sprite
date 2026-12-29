@@ -116,8 +116,8 @@ const (
 	// pairs now has another name, schema, parent, bound, or partition key.
 	// Partition maintenance is DDL, which logical decoding does not carry,
 	// so neither the stream nor the copy sees the rows it moved. A resume's
-	// inspection also raises it when the shadow tree no longer pairs with
-	// the source tree, whichever side changed.
+	// inspection and a tree's cutover gate also raise it when the shadow
+	// tree no longer pairs with the source tree, whichever side changed.
 	CausePartitionTreeDrift RefusalCause = "partition-tree-drift"
 	// CauseCutoverUnverified means the cutover gate was handed no usable
 	// data-equality proof (CO-1): the built-shadow proof or the verified

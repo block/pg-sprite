@@ -127,6 +127,56 @@ func TestGateCutoverTreeRefusesAPartitionAddedAfterTheBuild(t *testing.T) {
 	assert.ErrorContains(t, err, "events_more added")
 }
 
+// shadowOf names the shadow of the events tree's relation table, quoted
+// and qualified for the fixture's DDL.
+func (f shadowFixture) shadowOf(table string) string {
+	return "%s." + pgx.Identifier{schemachange.ShadowName(f.schema, table)}.Sanitize()
+}
+
+// A table attached to the shadow root after the build holds rows no leaf
+// proof covers, and the swap would bring them live, so the gate refuses
+// the tree as drifted (ST-6) though the source tree is unchanged.
+func TestGateCutoverTreeRefusesAPartitionAddedToTheShadowTreeAfterTheBuild(t *testing.T) {
+	f := newShadowFixture(t)
+	s := f.stageEventsTree(t)
+	f.exec(t, `
+		CREATE TABLE %s.events_extra PARTITION OF `+f.shadowOf("events")+`
+			FOR VALUES FROM (3000) TO (4000)`)
+
+	_, err := f.gateTree(t, s, s.leaves)
+	assert.Equal(t, schemachange.CausePartitionTreeDrift, schemachange.RefusalCauseOf(err))
+	assert.ErrorContains(t, err, "shadow partition "+f.schema+".events_extra pairs no partition of the tree")
+}
+
+// A shadow leaf renamed after the build no longer wears the name its pair
+// gives it, so the rename plan would name a relation that is not there;
+// the gate refuses the tree as drifted.
+func TestGateCutoverTreeRefusesAShadowPartitionRenamedAfterTheBuild(t *testing.T) {
+	f := newShadowFixture(t)
+	s := f.stageEventsTree(t)
+	f.exec(t, `ALTER TABLE `+f.shadowOf("events_low")+` RENAME TO events_low_moved`)
+
+	_, err := f.gateTree(t, s, s.leaves)
+	assert.Equal(t, schemachange.CausePartitionTreeDrift, schemachange.RefusalCauseOf(err))
+	assert.ErrorContains(t, err, "partition "+f.schema+".events_low has no shadow partition")
+}
+
+// A shadow leaf dropped and created again under its name and bound pairs
+// by name, but it is not the relation its leaf proof verified, and it is
+// empty, so the gate refuses it by its OID.
+func TestGateCutoverTreeRefusesAShadowPartitionReplacedAfterTheBuild(t *testing.T) {
+	f := newShadowFixture(t)
+	s := f.stageEventsTree(t)
+	f.exec(t, `
+		DROP TABLE `+f.shadowOf("events_low")+`;
+		CREATE TABLE `+f.shadowOf("events_low")+` PARTITION OF `+f.shadowOf("events")+`
+			FOR VALUES FROM (0) TO (1000)`)
+
+	_, err := f.gateTree(t, s, s.leaves)
+	assert.Equal(t, schemachange.CausePartitionTreeDrift, schemachange.RefusalCauseOf(err))
+	assert.ErrorContains(t, err, "shadow partition "+f.schema+"."+schemachange.ShadowName(f.schema, "events_low")+" is relation")
+}
+
 // The swap gives each source partition its _old name; a relation already
 // wearing that name would fail the rename under the lock, so the gate
 // refuses it first (ST-5).
