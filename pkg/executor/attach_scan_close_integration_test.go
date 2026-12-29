@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"sync"
@@ -10,10 +11,13 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/internal/testutil"
+	"github.com/block/pg-sprite/pkg/dbconn"
 )
 
 // stallingConn is a connection whose writes, once stalled, block as a
@@ -125,4 +129,68 @@ func TestCollectAttachNoticesClosesAStalledSessionWithinTheCleanupBound(t *testi
 	case <-time.After(sessionCleanupTimeout + 5*time.Second):
 		t.Fatalf("the attach's session did not close within %s of a stalled socket", sessionCleanupTimeout)
 	}
+}
+
+// errInjectedSessionClose is what a failingCloseConn's close returns.
+var errInjectedSessionClose = errors.New("injected failure closing the attach's session")
+
+// failingCloseConn is a connection whose first close fails with
+// errInjectedSessionClose after closing the socket. pgconn closes the
+// socket a second time on its way out; only the first close is the one its
+// caller sees.
+type failingCloseConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *failingCloseConn) Close() error {
+	err := c.Conn.Close()
+	if !c.closed.CompareAndSwap(false, true) {
+		return err
+	}
+	return errors.Join(errInjectedSessionClose, err)
+}
+
+// failingClosePool is a pool whose connections' closes fail. The wrapper
+// goes in through AfterNetConnect, above TLS, so it sees the close the
+// session makes whether or not PG_DSN asks for TLS.
+func failingClosePool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	beforeConnect := func(_ context.Context, cc *pgx.ConnConfig) error {
+		cc.AfterNetConnect = func(_ context.Context, _ *pgconn.Config, c net.Conn) (net.Conn, error) {
+			return &failingCloseConn{Conn: c}, nil
+		}
+		return nil
+	}
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t), BeforeConnect: beforeConnect})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+// A close that fails after the attempt succeeded leaves the attempt's
+// outcome standing: the ATTACH committed, so the step returns what the
+// session collected and no error. A close that fails after the attempt
+// failed is reported with the attempt's error.
+func TestAttachSessionCloseFailureKeepsTheAttemptsOutcome(t *testing.T) {
+	t.Run("after a successful attempt", func(t *testing.T) {
+		pool := failingClosePool(t)
+		const notice = `partition constraint for table "orders_2027" is implied by existing constraints`
+
+		notices, err := collectAttachNotices(t.Context(), pool, func(session *pgx.Conn) error {
+			_, err := session.Exec(t.Context(), `DO $$ BEGIN RAISE NOTICE '`+notice+`'; END $$`)
+			return err
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{notice}, notices, "the notice the session received is kept")
+	})
+
+	t.Run("after a failed attempt", func(t *testing.T) {
+		pool := failingClosePool(t)
+		errAttempt := errors.New("attempt failed")
+
+		_, err := collectAttachNotices(t.Context(), pool, func(*pgx.Conn) error { return errAttempt })
+		require.ErrorIs(t, err, errAttempt)
+		assert.ErrorIs(t, err, errInjectedSessionClose)
+	})
 }
