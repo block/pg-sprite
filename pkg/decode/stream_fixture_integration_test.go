@@ -41,7 +41,13 @@ func (f slotFixture) openStream(t *testing.T, from decode.LSN) fixtureStream {
 // the fixture's own, for a test that needs a hook on the dial.
 func (f slotFixture) openStreamWith(t *testing.T, cfg dbconn.Config, from decode.LSN) fixtureStream {
 	t.Helper()
-	stream, err := decode.OpenStream(t.Context(), cfg, f.pool, f.target, from)
+	var stream *decode.Stream
+	var err error
+	if f.target.Tree() {
+		stream, err = decode.OpenTreeStream(t.Context(), cfg, f.pool, f.leaves, from)
+	} else {
+		stream, err = decode.OpenStream(t.Context(), cfg, f.pool, f.target, from)
+	}
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		// A test that already closed the stream leaves a closed connection

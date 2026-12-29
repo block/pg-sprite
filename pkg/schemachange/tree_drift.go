@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/block/pg-sprite/pkg/dbconn"
 )
 
 // checkTreeDrift reads, in tx, the partitions under the source tree's root
@@ -17,16 +19,18 @@ import (
 // bound or parent changes which rows it holds. Partitions are matched by
 // OID, so a partition detached and attached again under another bound is a
 // change of that partition, and one dropped and created again under the
-// same name is one gone and one added. The detail lists every partition
-// added, gone, or changed, so the operator sees what maintenance ran.
+// same name is one gone and one added. A partition detached and attached
+// again under the same bound is a change too: the stream carried none of
+// the writes made to it while it was out of the tree, which its new
+// pg_inherits row shows. The detail lists every partition added, gone, or
+// changed, so the operator sees what maintenance ran.
 //
-// The check is a read of the catalog under tx's snapshot, for a tree's run
-// to make at each checkpoint write, so a resume never continues over a
-// changed tree, and again under the cutover lock, where no partition
-// maintenance can run beside it.
+// The check is a read of the catalog under tx's snapshot, for a tree's
+// cutover to make under its lock, where no partition maintenance can run
+// beside it (readTreeAsBuilt).
 func checkTreeDrift(ctx context.Context, tx pgx.Tx, tree shadowTree) error {
 	// INV: ST-6
-	now, err := listTreePartitions(ctx, tx, tree.schema, tree.rootOID)
+	now, err := readTreeAsBuilt(ctx, tx, tree.schema, tree.rootOID)
 	if err != nil {
 		return err
 	}
@@ -59,10 +63,50 @@ func checkTreeDrift(ctx context.Context, tx pgx.Tx, tree shadowTree) error {
 		tree.schema, tree.root, strings.Join(drift, "; "))
 }
 
+// readTreeAsBuilt lists the partitions under rootOID with the catalog alone
+// on the search_path, as the build recorded them, so a function outside
+// the catalog in a key prints schema-qualified in both. It reads in a
+// savepoint it rolls back, which undoes its SET LOCAL and leaves the
+// caller's search_path as it was.
+func readTreeAsBuilt(ctx context.Context, tx pgx.Tx, schema string, rootOID uint32) ([]treePartition, error) {
+	savepoint, err := tx.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("open the partition tree drift check's savepoint: %w", err)
+	}
+	partitions, err := listUnderCatalogPath(ctx, savepoint, schema, rootOID)
+	if rollbackErr := savepoint.Rollback(ctx); rollbackErr != nil {
+		return nil, fmt.Errorf("roll back the partition tree drift check's savepoint: %w", rollbackErr)
+	}
+	return partitions, err
+}
+
+// listUnderCatalogPath sets the catalog alone as tx's search_path and
+// lists the partitions under rootOID.
+func listUnderCatalogPath(ctx context.Context, tx pgx.Tx, schema string, rootOID uint32) ([]treePartition, error) {
+	if _, err := tx.Exec(ctx, dbconn.LocalSearchPath("pg_catalog")); err != nil {
+		return nil, fmt.Errorf("set partition tree drift search_path: %w", err)
+	}
+	return listTreePartitions(ctx, tx, schema, rootOID)
+}
+
 // partitionChange describes how a partition the shadow tree pairs now
 // differs from what the tree recorded — its name, schema, parent, bound,
-// or partition key — or returns "" when it does not.
+// or partition key, or else its attachment — or returns "" when it does
+// not.
 func partitionChange(schema string, was shadowTreePartition, now treePartition) string {
+	changes := recordedChanges(schema, was, now)
+	if len(changes) == 0 && now.attachment != was.attachment {
+		changes = append(changes, "detached and attached again under the same bound, or detaching")
+	}
+	if len(changes) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s.%s %s", schema, was.source, strings.Join(changes, ", "))
+}
+
+// recordedChanges lists each fact the shadow tree recorded for a partition
+// — its name, schema, parent, bound, and partition key — that now differs.
+func recordedChanges(schema string, was shadowTreePartition, now treePartition) []string {
 	var changes []string
 	if now.name != was.source {
 		changes = append(changes, "renamed to "+now.name)
@@ -79,8 +123,5 @@ func partitionChange(schema string, was shadowTreePartition, now treePartition) 
 	if now.partitionKey != was.partitionKey {
 		changes = append(changes, fmt.Sprintf("now partitioned by %q, was by %q", now.partitionKey, was.partitionKey))
 	}
-	if len(changes) == 0 {
-		return ""
-	}
-	return fmt.Sprintf("%s.%s %s", schema, was.source, strings.Join(changes, ", "))
+	return changes
 }

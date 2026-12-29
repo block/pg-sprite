@@ -137,7 +137,7 @@ func (f verifierFixture) prepare(t *testing.T) (preflight.CopySwapTarget, *dbcon
 }
 
 // shadowName is the schema-qualified, quoted shadow table.
-func (f verifierFixture) shadowName(shadow schemachange.BuiltShadow) string {
+func (f verifierFixture) shadowName(shadow copier.Shadow) string {
 	return pgx.Identifier{f.schema, shadow.ShadowTable()}.Sanitize()
 }
 

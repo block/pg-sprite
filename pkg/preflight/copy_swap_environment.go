@@ -156,9 +156,11 @@ const DefaultSlotLagCeiling int64 = 1 << 30
 // caller sets none. The swap locks every partition of both trees in one
 // transaction and renames each partition and its indexes there, and every
 // lock it holds fills a slot of the server's shared lock table
-// (max_locks_per_transaction times the connection limit), so the ceiling
-// keeps a tree's swap well inside the default table; it is a conservative
-// bound, not a measured one.
+// (max_locks_per_transaction times the connection limit). The ceiling
+// counts leaves only: the sub-partitioned partitions and every partition
+// index are locked too and not counted, so a tree of many indexed leaves
+// can need more locks than the default table holds even under the
+// ceiling. It is a size policy, not a measured bound on the swap's locks.
 const DefaultMaxPartitions = 256
 
 // CopySwapEnvironmentError reports that the cluster or the volume cannot
