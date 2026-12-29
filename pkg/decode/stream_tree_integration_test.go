@@ -1,6 +1,7 @@
 package decode_test
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -96,6 +97,28 @@ func TestStreamNamesTheLeafEachChangeOfATreeWasWrittenTo(t *testing.T) {
 		{decode.Insert, "events_high_b", 2600},
 		{decode.Delete, "events_high_b", 2500},
 	}, got)
+}
+
+// The swap's drain opens a tree's stream while the swap holds ACCESS
+// EXCLUSIVE on the root and every partition, so the stream reads the tree's
+// leaves without locking any relation of it: here another session holds
+// that lock on the root while the stream opens, and the stream still
+// decodes the change written before the lock was taken.
+func TestStreamOpensOnATreeWhoseRootIsLockedExclusively(t *testing.T) {
+	f := newTreeSlotFixture(t)
+	slot := f.createSlot(t)
+	f.exec(t, `INSERT INTO %s.events (id, note) VALUES (2500, 'high b')`)
+	tx, err := f.pool.Begin(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, tx.Rollback(context.WithoutCancel(t.Context()))) })
+	_, err = tx.Exec(t.Context(), fmt.Sprintf(`LOCK TABLE %s.events IN ACCESS EXCLUSIVE MODE`, f.schema))
+	require.NoError(t, err)
+
+	stream := f.openStream(t, slot.ConsistentPoint())
+
+	ev := nextChange(t, stream)
+	assert.Equal(t, "events_high_b", ev.Partition)
+	assert.EqualValues(t, 2500, ev.Key)
 }
 
 // A partition created under the tree after the stream opened joins the

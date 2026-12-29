@@ -56,7 +56,7 @@ func (r *Runner) swapLive(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.
 	if err != nil {
 		return checksum.Report{}, err
 	}
-	cap, liveCtx, err := r.startCapture(ctx, pool, target, flusher, fill.positions, from)
+	cap, liveCtx, err := r.startCapture(ctx, pool, target, flusher, fill, from)
 	if err != nil {
 		return checksum.Report{}, err
 	}
@@ -73,7 +73,11 @@ func (r *Runner) swapLive(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.
 	if err := r.save(ctx, lock, state, checkpoint.PhaseCutover); err != nil {
 		return report, err
 	}
-	drain := r.drain(target, state.built, flusher, state.cp.Watermark, state.cp.LastAppliedLSN)
+	landed, err := landedThrough(state.cp)
+	if err != nil {
+		return report, err
+	}
+	drain := r.drain(target, state.built, flusher, landed, state.cp.LastAppliedLSN)
 	swapped, err := Cutover(ctx, pool, lock, ready, drain, r.cutoverOptions())
 	if err != nil {
 		return report, err
@@ -87,10 +91,12 @@ func (r *Runner) swapLive(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.
 // runs: the copier, when the row is still copying, and in either case the
 // position source the catch-up reads for the keys it may write (CO-4) and
 // the lag the copier is paced by, which reads the capture once the capture
-// has started.
+// has started. A tree's fill has no one copier or position: leaves follows
+// the copy of each leaf in turn (copyLeaves).
 type liveFill struct {
 	copier    *copier.Copier
 	positions applier.PositionSource
+	leaves    *leafPositions
 	lag       *streamLag
 }
 
@@ -100,6 +106,9 @@ type liveFill struct {
 // copier resumes from, and the copier's own position is what landed.
 func (r *Runner) newLiveFill(target preflight.CopySwapTarget, lock *dbconn.TableLockSession, state *runState) (liveFill, error) {
 	lag := &streamLag{}
+	if target.Tree() {
+		return newLiveTreeFill(state, lag)
+	}
 	if state.cp.Phase == checkpoint.PhaseCopying {
 		c, err := copier.NewCopier(target, state.built, lock, state.cp.Watermark, r.pacedCopier(lag))
 		if err != nil {
@@ -134,8 +143,7 @@ func (p landedPosition) Position() copier.Position {
 // capture that fails ends the step in progress.
 func (r *Runner) fillLive(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, state *runState, fill liveFill, cap *capture) (CutoverReady, checksum.Report, error) {
 	if state.cp.Phase == checkpoint.PhaseCopying {
-		r.startPhase(progress.OperationCopy)
-		if err := r.runCopy(ctx, pool, lock, copyRun{copier: fill.copier, frontier: &state.cp.Watermark, applied: cap.catchup.Confirmed}, state, checkpoint.PhaseCatchingUp); err != nil {
+		if err := r.copyLive(ctx, pool, lock, target, state, fill, cap); err != nil {
 			return CutoverReady{}, checksum.Report{}, err
 		}
 	}
@@ -148,24 +156,7 @@ func (r *Runner) fillLive(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.
 			return CutoverReady{}, checksum.Report{}, err
 		}
 	}
-	verified, report, err := r.verifyWith(ctx, lock, target, verifyScope{shadow: state.built, through: state.cp.Watermark}, func(ctx context.Context, verifier *checksum.Verifier) (checksum.Outcome, error) {
-		live := r.opts.Live
-		live.Confirmed = r.liveConfirmed(cap.catchup)
-		// INV: CO-1 — a key still changing when its chunk runs out of
-		// rereads is left for the run's swap, which compares it where it
-		// cannot change; the cap bounds what that reads under the lock.
-		if live.CarryKeys == 0 {
-			live.CarryKeys = checksum.MaxCarryKeys
-		}
-		// INV: CO-3 — the policy is stated: a difference the stream
-		// cannot explain within the settle wait stops the run, since the
-		// stream is the shadow's only other writer.
-		return verifier.CheckLive(ctx, pool, state.cp.Watermark, checksum.DivergenceAbort, live)
-	})
-	if err != nil {
-		return CutoverReady{}, report, err
-	}
-	ready, err := GateCutover(ctx, pool, lock, state.built, verified, r.opts.Shadow)
+	ready, report, err := r.verifyLive(ctx, pool, lock, target, state, cap)
 	if err != nil {
 		return CutoverReady{}, report, err
 	}
@@ -181,6 +172,73 @@ func (r *Runner) fillLive(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.
 		return CutoverReady{}, report, err
 	}
 	return ready, report, nil
+}
+
+// copyLive runs a live run's copy under its capture: the table's copier,
+// or every leaf of a tree in turn with the catch-up reading the leaf being
+// copied from its copier. Either leaves the row in PhaseCatchingUp.
+func (r *Runner) copyLive(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, state *runState, fill liveFill, cap *capture) error {
+	r.startPhase(progress.OperationCopy)
+	if target.Tree() {
+		return r.copyLeaves(ctx, pool, lock, target, state, leafFill{
+			opts: r.pacedCopier(fill.lag), applied: cap.catchup.Confirmed, positions: fill.leaves, next: checkpoint.PhaseCatchingUp,
+		})
+	}
+	return r.runCopy(ctx, pool, lock, copyRun{copier: fill.copier, frontier: &state.cp.Watermark, applied: cap.catchup.Confirmed}, state, checkpoint.PhaseCatchingUp)
+}
+
+// verifyLive runs a live run's verification and gate: one live pass over
+// the table, or one per leaf pair of a tree, and the gate of its kind.
+func (r *Runner) verifyLive(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, state *runState, cap *capture) (CutoverReady, checksum.Report, error) {
+	if target.Tree() {
+		verified, report, err := r.verifyLeaves(ctx, lock, target, state, func(through copier.Watermark, carried int) verifyPass {
+			return r.livePass(pool, cap, through, carried)
+		})
+		if err != nil {
+			return CutoverReady{}, report, err
+		}
+		ready, err := GateCutoverTree(ctx, pool, lock, state.built, verified, r.opts.Shadow)
+		return ready, report, err
+	}
+	verified, report, err := r.verifyWith(ctx, lock, target, verifyScope{shadow: state.built, through: state.cp.Watermark}, r.livePass(pool, cap, state.cp.Watermark, 0))
+	if err != nil {
+		return CutoverReady{}, report, err
+	}
+	ready, err := GateCutover(ctx, pool, lock, state.built, verified, r.opts.Shadow)
+	return ready, report, err
+}
+
+// livePass is one live verification pass through the frontier through,
+// with the capture's catch-up as its confirmed source, allowed to leave
+// for the swap what the passes before it, which left carried keys, have
+// not used of the run's carry budget.
+func (r *Runner) livePass(pool *pgxpool.Pool, cap *capture, through copier.Watermark, carried int) verifyPass {
+	return func(ctx context.Context, verifier *checksum.Verifier) (checksum.Outcome, error) {
+		live := r.opts.Live
+		live.Confirmed = r.liveConfirmed(cap.catchup)
+		// INV: CO-1 — a key still changing when its chunk runs out of
+		// rereads is left for the run's swap, which compares it where it
+		// cannot change; the cap bounds what that reads under the lock,
+		// across every leaf of a tree, as the tree gate counts them.
+		live.CarryKeys = carryAllowance(live.CarryKeys, carried)
+		// INV: CO-3 — the policy is stated: a difference the stream
+		// cannot explain within the settle wait stops the run, since the
+		// stream is the shadow's only other writer.
+		return verifier.CheckLive(ctx, pool, through, checksum.DivergenceAbort, live)
+	}
+}
+
+// carryAllowance is how many keys one live pass may leave for the swap:
+// what is left of the run's budget once earlier passes over a tree's other
+// leaves left carried keys. The budget is the configured count, or
+// checksum.MaxCarryKeys when none is configured; an allowance of zero
+// leaves no key.
+func carryAllowance(configured, carried int) int {
+	budget := configured
+	if budget == 0 {
+		budget = checksum.MaxCarryKeys
+	}
+	return max(budget-carried, 0)
 }
 
 // liveConfirmed is the catch-up a live run's verification pass reads its

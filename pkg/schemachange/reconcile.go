@@ -58,6 +58,12 @@ func NewReconciler(cfg dbconn.Config, lock *dbconn.TableLockSession, store *chec
 	if err := checkProof(target); err != nil {
 		return nil, err
 	}
+	if target.Tree() {
+		// INV: ST-4 — a tree's row keeps its frontiers per leaf, and the
+		// clear and the recopy here read the table-wide watermark alone, so
+		// they would leave every leaf's copy unrepaired.
+		return nil, fmt.Errorf("%w: %s.%s is the root of a partition tree, whose lost slot is not reconciled; restart the run or discard it", preflight.ErrCopySwapProofMismatch, target.Schema(), target.Table())
+	}
 	if !target.DecodesWAL() {
 		// INV: ST-4 — a run without a slot has no slot to lose.
 		return nil, fmt.Errorf("%w (ST-4): copy-and-swap proof for %s.%s was not verified for a run that decodes WAL", ErrInvariantViolation, target.Schema(), target.Table())
