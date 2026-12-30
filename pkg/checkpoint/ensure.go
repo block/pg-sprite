@@ -89,7 +89,9 @@ func (s *Store) Ensure(ctx context.Context) error {
 		// Redundant safety closer: after a successful Commit this returns
 		// the guaranteed ErrTxClosed; on a failure path the server aborts
 		// the transaction with its session either way.
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		// INV: LK-2 — bounded, so a stalled network cannot hold the caller
+		// past its stop.
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 	if _, err := tx.Exec(ctx, ensureLockSQL, dbconn.TableLockClassID, SchemaName, TableName); err != nil {
 		return fmt.Errorf("lock for create of %s: %w", tableIdent, err)

@@ -6,7 +6,6 @@ import (
 	"math/rand/v2"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -123,6 +122,46 @@ func (f treeFixture) pair(t *testing.T, source, shadow string) treePair {
 	return p
 }
 
+// treeRun is what a tree's catch-up runs on: the root's proof, the lock on
+// the source root, the tree's stream from a fresh slot, and the flusher
+// that writes through the shadow root.
+type treeRun struct {
+	target  preflight.CopySwapTarget
+	lock    *dbconn.TableLockSession
+	stream  *decode.Stream
+	flusher *applier.Flusher
+}
+
+// openTreeRun proves the events tree's root, takes its lock, creates its
+// slot, opens the stream with the leaves the run reads, and makes the
+// flusher for the shadow root. Cleanups close each in turn.
+func (f treeFixture) openTreeRun(t *testing.T) treeRun {
+	t.Helper()
+	target, err := preflight.CheckCopySwapTree(t.Context(), f.pool, f.schema, "events",
+		preflight.CopySwapEnvironment{LogicalDecoding: true, FreeDiskBytes: testutil.UnlimitedDisk})
+	require.NoError(t, err)
+
+	lock, err := dbconn.AcquireTableLock(t.Context(), f.cfg, f.schema, "events")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, lock.Release(context.WithoutCancel(t.Context()))) })
+	slot, err := decode.CreateSlot(t.Context(), f.cfg, f.pool, target)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		assert.NoError(t, slot.Close(ctx))
+		assert.NoError(t, decode.DropSlot(ctx, f.cfg, f.pool, slot.Name()))
+	})
+	runLeaves, err := decode.ReadTreeLeaves(t.Context(), f.pool, target)
+	require.NoError(t, err)
+	stream, err := decode.OpenTreeStream(t.Context(), f.cfg, f.pool, runLeaves, slot.ConsistentPoint())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, stream.Close(context.WithoutCancel(t.Context()))) })
+
+	flusher, err := applier.NewFlusher(target, f.pair(t, "events", "_shadow_events"), lock, applier.Options{})
+	require.NoError(t, err)
+	return treeRun{target: target, lock: lock, stream: stream, flusher: flusher}
+}
+
 // treeLeaves are the events tree's leaves, in the order the test copies them.
 var treeLeaves = []string{"events_low", "events_high_a", "events_high_b"}
 
@@ -141,26 +180,8 @@ var treeLeaves = []string{"events_low", "events_high_a", "events_high_b"}
 func TestTreeCatchupConvergesEveryLeafWhileTheLeavesAreCopiedInTurn(t *testing.T) {
 	f := newTreeFixture(t)
 	f.createEventsTree(t)
-	target, err := preflight.CheckCopySwapTree(t.Context(), f.pool, f.schema, "events",
-		preflight.CopySwapEnvironment{LogicalDecoding: true, FreeDiskBytes: testutil.UnlimitedDisk})
-	require.NoError(t, err)
-
-	lock, err := dbconn.AcquireTableLock(t.Context(), f.cfg, f.schema, "events")
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, lock.Release(context.WithoutCancel(t.Context()))) })
-	slot, err := decode.CreateSlot(t.Context(), f.cfg, f.pool, target)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		ctx := context.WithoutCancel(t.Context())
-		assert.NoError(t, slot.Close(ctx))
-		assert.NoError(t, decode.DropSlot(ctx, f.cfg, f.pool, slot.Name()))
-	})
-	stream, err := decode.OpenStream(t.Context(), f.cfg, f.pool, target, slot.ConsistentPoint())
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, stream.Close(context.WithoutCancel(t.Context()))) })
-
-	flusher, err := applier.NewFlusher(target, f.pair(t, "events", "_shadow_events"), lock, applier.Options{})
-	require.NoError(t, err)
+	run := f.openTreeRun(t)
+	target, lock, stream, flusher := run.target, run.lock, run.stream, run.flusher
 	leaves := leafCopiers{}
 	for _, leaf := range treeLeaves {
 		c, err := copier.NewCopier(target, f.pair(t, leaf, "_shadow_"+leaf), lock, copier.Watermark{}, copier.Options{
@@ -173,7 +194,7 @@ func TestTreeCatchupConvergesEveryLeafWhileTheLeavesAreCopiedInTurn(t *testing.T
 
 	// One position cannot judge a tree's keys, so the plain catch-up
 	// refuses the tree's flusher.
-	_, err = applier.NewCatchup(stream, flusher, leaves["events_low"], applier.CatchupOptions{})
+	_, err := applier.NewCatchup(stream, flusher, leaves["events_low"], applier.CatchupOptions{})
 	require.ErrorIs(t, err, applier.ErrInvariantViolation)
 
 	catchup, err := applier.NewTreeCatchup(stream, flusher, leaves, applier.CatchupOptions{})
@@ -235,6 +256,7 @@ func TestTreeCatchupConvergesEveryLeafWhileTheLeavesAreCopiedInTurn(t *testing.T
 // changes keep arriving in every leaf while each is copied.
 type treeWriter struct {
 	quit chan struct{}
+	once sync.Once
 	wg   sync.WaitGroup
 	err  error
 }
@@ -257,14 +279,22 @@ func startTreeWriter(t *testing.T, f treeFixture) *treeWriter {
 			}
 		}
 	})
+	t.Cleanup(w.halt)
 	return w
 }
 
+// stop halts the writer and requires that none of its updates failed.
 func (w *treeWriter) stop(t *testing.T) {
 	t.Helper()
-	close(w.quit)
-	w.wg.Wait()
+	w.halt()
 	require.NoError(t, w.err)
+}
+
+// halt stops the writer and waits for it, once, so a test that fails
+// before stop does not leave it running until the test's context ends.
+func (w *treeWriter) halt() {
+	w.once.Do(func() { close(w.quit) })
+	w.wg.Wait()
 }
 
 // awaitTreeConfirmed waits for the catch-up to confirm past the server's
@@ -272,26 +302,8 @@ func (w *treeWriter) stop(t *testing.T) {
 // the shadow or was discarded as one a leaf's copy reads itself.
 func awaitTreeConfirmed(t *testing.T, f treeFixture, catchup *applier.Catchup, done chan error) {
 	t.Helper()
-	var text string
-	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT pg_current_wal_lsn()::text`).Scan(&text))
-	end, err := decode.ParseLSN(text)
-	require.NoError(t, err)
-	const confirmDeadline = 30 * time.Second
-	deadline := time.NewTimer(confirmDeadline)
-	defer deadline.Stop()
-	poll := time.NewTicker(20 * time.Millisecond)
-	defer poll.Stop()
-	for {
-		s := catchup.Status()
-		if s.Confirmed >= end && s.WALEnd >= end {
-			return
-		}
-		select {
-		case err := <-done:
-			t.Fatalf("catch-up returned before confirming past %s: %v", end, err)
-		case <-deadline.C:
-			t.Fatalf("catch-up did not confirm past %s within %s; last status %+v", end, confirmDeadline, s)
-		case <-poll.C:
-		}
-	}
+	end := currentWALLSN(t, f)
+	treeCatchupRun{catchup, done}.awaitStatus(t, "confirm past "+end.String(), func(s applier.Status) bool {
+		return s.Confirmed >= end && s.WALEnd >= end
+	})
 }

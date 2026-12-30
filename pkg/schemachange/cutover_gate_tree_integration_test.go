@@ -84,17 +84,21 @@ func TestGateCutoverTreeRefusesProofsThatDoNotCoverEveryLeafOnce(t *testing.T) {
 	t.Run("a leaf proven twice", func(t *testing.T) {
 		_, err := f.gateTree(t, s, append([]checksum.VerifiedShadow{s.leaves[0]}, s.leaves...))
 		assert.Equal(t, schemachange.CauseCutoverUnverified, schemachange.RefusalCauseOf(err))
+		assert.ErrorContains(t, err, "a second verified shadow proof for leaf "+f.schema+"."+s.leaves[0].Table())
 	})
 	t.Run("a plain table's proof", func(t *testing.T) {
 		_, err := f.gateTree(t, s, append(s.leaves, orders.verified))
 		assert.Equal(t, schemachange.CauseCutoverUnverified, schemachange.RefusalCauseOf(err))
+		assert.ErrorContains(t, err, "verified shadow proof for "+f.schema+".orders into "+orders.verified.Shadow()+" is not for a leaf pair")
 	})
 }
 
 // The swap compares every key the leaves' passes left for it under one
 // ACCESS EXCLUSIVE lock on the whole tree, so the leaves together may leave
 // no more than one pass may: three leaves each within the bound but past it
-// between them are refused.
+// between them are refused. Each proof is one the verifier could mint, so
+// the refusal is write load to verify again after, not an invariant
+// violation.
 func TestGateCutoverTreeRefusesLeavesCarryingMoreKeysBetweenThemThanAPassMayLeave(t *testing.T) {
 	f := newShadowFixture(t)
 	s := f.stageEventsTree(t)
@@ -105,7 +109,7 @@ func TestGateCutoverTreeRefusesLeavesCarryingMoreKeysBetweenThemThanAPassMayLeav
 	}
 
 	_, err := f.gateTree(t, s, leaves)
-	assert.Equal(t, schemachange.CauseCutoverUnverified, schemachange.RefusalCauseOf(err))
+	assert.Equal(t, schemachange.CauseCutoverCarryExceeded, schemachange.RefusalCauseOf(err))
 	assert.ErrorContains(t, err, "verified shadow proofs leave 1026 keys")
 }
 
@@ -121,6 +125,56 @@ func TestGateCutoverTreeRefusesAPartitionAddedAfterTheBuild(t *testing.T) {
 	_, err := f.gateTree(t, s, s.leaves)
 	assert.Equal(t, schemachange.CausePartitionTreeDrift, schemachange.RefusalCauseOf(err))
 	assert.ErrorContains(t, err, "events_more added")
+}
+
+// shadowOf names the shadow of the events tree's relation table, quoted
+// and qualified for the fixture's DDL.
+func (f shadowFixture) shadowOf(table string) string {
+	return "%s." + pgx.Identifier{schemachange.ShadowName(f.schema, table)}.Sanitize()
+}
+
+// A table attached to the shadow root after the build holds rows no leaf
+// proof covers, and the swap would bring them live, so the gate refuses
+// the tree as drifted (ST-6) though the source tree is unchanged.
+func TestGateCutoverTreeRefusesAPartitionAddedToTheShadowTreeAfterTheBuild(t *testing.T) {
+	f := newShadowFixture(t)
+	s := f.stageEventsTree(t)
+	f.exec(t, `
+		CREATE TABLE %s.events_extra PARTITION OF `+f.shadowOf("events")+`
+			FOR VALUES FROM (3000) TO (4000)`)
+
+	_, err := f.gateTree(t, s, s.leaves)
+	assert.Equal(t, schemachange.CausePartitionTreeDrift, schemachange.RefusalCauseOf(err))
+	assert.ErrorContains(t, err, "shadow partition "+f.schema+".events_extra pairs no partition of the tree")
+}
+
+// A shadow leaf renamed after the build no longer wears the name its pair
+// gives it, so the rename plan would name a relation that is not there;
+// the gate refuses the tree as drifted.
+func TestGateCutoverTreeRefusesAShadowPartitionRenamedAfterTheBuild(t *testing.T) {
+	f := newShadowFixture(t)
+	s := f.stageEventsTree(t)
+	f.exec(t, `ALTER TABLE `+f.shadowOf("events_low")+` RENAME TO events_low_moved`)
+
+	_, err := f.gateTree(t, s, s.leaves)
+	assert.Equal(t, schemachange.CausePartitionTreeDrift, schemachange.RefusalCauseOf(err))
+	assert.ErrorContains(t, err, "partition "+f.schema+".events_low has no shadow partition")
+}
+
+// A shadow leaf dropped and created again under its name and bound pairs
+// by name, but it is not the relation its leaf proof verified, and it is
+// empty, so the gate refuses it by its OID.
+func TestGateCutoverTreeRefusesAShadowPartitionReplacedAfterTheBuild(t *testing.T) {
+	f := newShadowFixture(t)
+	s := f.stageEventsTree(t)
+	f.exec(t, `
+		DROP TABLE `+f.shadowOf("events_low")+`;
+		CREATE TABLE `+f.shadowOf("events_low")+` PARTITION OF `+f.shadowOf("events")+`
+			FOR VALUES FROM (0) TO (1000)`)
+
+	_, err := f.gateTree(t, s, s.leaves)
+	assert.Equal(t, schemachange.CausePartitionTreeDrift, schemachange.RefusalCauseOf(err))
+	assert.ErrorContains(t, err, "shadow partition "+f.schema+"."+schemachange.ShadowName(f.schema, "events_low")+" is relation")
 }
 
 // The swap gives each source partition its _old name; a relation already
@@ -147,4 +201,43 @@ func TestGateCutoverAndGateCutoverTreeRefuseTheOthersProof(t *testing.T) {
 	assert.ErrorIs(t, err, preflight.ErrCopySwapProofMismatch)
 	_, err = schemachange.GateCutoverTree(t.Context(), f.pool, orders.lock, orders.built, []checksum.VerifiedShadow{orders.verified}, schemachange.Options{})
 	assert.ErrorIs(t, err, preflight.ErrNotPartitionTree)
+}
+
+// A unique index created on one source partition after the build is one its
+// shadow partition does not have, and the swap would leave the live
+// partition without it, so the gate refuses the tree as the build refuses
+// a partition-local index (ST-5).
+func TestGateCutoverTreeRefusesAnIndexAddedToAPartitionAfterTheBuild(t *testing.T) {
+	f := newShadowFixture(t)
+	s := f.stageEventsTree(t)
+	f.exec(t, `CREATE UNIQUE INDEX events_low_id_note ON %s.events_low (id, note)`)
+
+	_, err := f.gateTree(t, s, s.leaves)
+	assert.Equal(t, schemachange.CauseShadowPartitionLocal, schemachange.RefusalCauseOf(err))
+	assert.ErrorContains(t, err, "partition "+f.schema+".events_low has index events_low_id_note")
+}
+
+// Row-level security enabled on one source partition after the build is
+// not on its shadow partition, so the gate refuses the tree.
+func TestGateCutoverTreeRefusesRowSecurityEnabledOnAPartitionAfterTheBuild(t *testing.T) {
+	f := newShadowFixture(t)
+	s := f.stageEventsTree(t)
+	f.exec(t, `ALTER TABLE %s.events_high_a ENABLE ROW LEVEL SECURITY`)
+
+	_, err := f.gateTree(t, s, s.leaves)
+	assert.Equal(t, schemachange.CauseShadowPartitionLocal, schemachange.RefusalCauseOf(err))
+	assert.ErrorContains(t, err, "partition "+f.schema+".events_high_a has row-level security")
+}
+
+// A grant on one source partition after the build is not on its shadow
+// partition, so the gate refuses the tree rather than swap in a partition
+// that lost it.
+func TestGateCutoverTreeRefusesAPartitionGrantedAfterTheBuild(t *testing.T) {
+	f, role := newShadowFixtureWithRole(t)
+	s := f.stageEventsTree(t)
+	f.exec(t, `GRANT SELECT ON %s.events_low TO `+role)
+
+	_, err := f.gateTree(t, s, s.leaves)
+	assert.Equal(t, schemachange.CauseShadowPartitionLocal, schemachange.RefusalCauseOf(err))
+	assert.ErrorContains(t, err, "partition "+f.schema+".events_low has grants that differ")
 }

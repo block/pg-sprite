@@ -233,13 +233,13 @@ func (r row) checkpoint() (Checkpoint, error) {
 	if err != nil {
 		return Checkpoint{}, fmt.Errorf("%w: %w", ErrInvariantViolation, err)
 	}
-	progress, err := decodePartitionProgress(r.partitionProgress)
-	if err != nil {
-		return Checkpoint{}, err
-	}
 	var watermark copier.Watermark
 	if r.watermark.Valid {
 		watermark = copier.NewWatermark(r.watermark.Int64)
+	}
+	progress, err := decodePartitionProgress(r.partitionProgress, watermark)
+	if err != nil {
+		return Checkpoint{}, err
 	}
 	return Checkpoint{
 		Schema:            r.schema,
