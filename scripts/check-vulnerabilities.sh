@@ -16,7 +16,7 @@
 # A failure here is usually not caused by the diff that triggered it. The
 # advisory database is external and moves on its own, so a graph that scanned
 # clean yesterday goes red today with no commit in between. The remedy is a
-# version bump, not a code change: the go directive in go.mod for a finding in
+# version bump, not a code change: the toolchain line in go.mod for a finding in
 # the standard library, the module's own version for a finding in a dependency.
 
 set -euo pipefail
@@ -29,10 +29,14 @@ cd "$(git rev-parse --show-toplevel)"
 GOVULNCHECK_VERSION="${GOVULNCHECK_VERSION:-v1.11.0}"
 
 # govulncheck judges the standard library of the toolchain go resolves to.
-# Pinning that toolchain to the go directive makes a local run judge the same
-# standard library CI does, which installs exactly that version. The directive
-# is read under GOTOOLCHAIN=auto so an older local toolchain can read it too.
-GOTOOLCHAIN="go$(GOTOOLCHAIN=auto go list -m -f '{{.GoVersion}}')"
+# Pinning that to go.mod's toolchain line makes a local run judge the same
+# standard library CI does, which installs exactly that version, even when a
+# newer Go is installed locally.
+GOTOOLCHAIN="$(sed -n 's/^toolchain //p' go.mod)"
+if [ -z "$GOTOOLCHAIN" ]; then
+    echo "go.mod has no toolchain line to pin the scan to." >&2
+    exit 1
+fi
 export GOTOOLCHAIN
 
 # The scanner lives in a directory named for its version, which this script

@@ -14,8 +14,8 @@ cd "$(git rev-parse --show-toplevel)"
 
 remote_name="$1"
 
-# Ensure GOROOT matches the Go version in go.mod (see pre-commit).
-GO_VERSION=$(sed -n 's/^go //p' go.mod | head -1)
+# Ensure GOROOT matches the toolchain line in go.mod (see pre-commit).
+GO_VERSION=$(sed -n 's/^toolchain go//p' go.mod | head -1)
 if [ -n "$GO_VERSION" ]; then
     for candidate in \
         "/opt/homebrew/opt/go/libexec" \
