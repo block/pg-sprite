@@ -2,6 +2,7 @@ package preflight_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -171,10 +172,18 @@ func TestCheckCopySwapTreeRefusesAPartitionWithADetachPending(t *testing.T) {
 	f.createEventsTree(t)
 	reader, err := f.pool.BeginTx(t.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		// The test rolls the reader back itself once the detach is
+		// cancelled; this one returns the connection if it stopped first.
+		if err := reader.Rollback(context.WithoutCancel(t.Context())); !errors.Is(err, pgx.ErrTxClosed) {
+			assert.NoError(t, err)
+		}
+	})
 	_, err = reader.Exec(t.Context(), `SELECT count(*) FROM `+f.schema+`.events`)
 	require.NoError(t, err)
 	conn, err := f.pool.Acquire(t.Context())
 	require.NoError(t, err)
+	t.Cleanup(conn.Release)
 	_, err = conn.Exec(t.Context(), `SET statement_timeout = '500ms'`)
 	require.NoError(t, err)
 	_, err = conn.Exec(t.Context(), `ALTER TABLE `+f.schema+`.events_high DETACH PARTITION `+f.schema+`.events_high_b CONCURRENTLY`)
