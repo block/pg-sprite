@@ -46,9 +46,9 @@ func isURLForm(dsn string) bool {
 // connection string, or "" when the key is absent, bound to an empty value,
 // or the string does not parse. The last binding wins, as it does for pgx.
 //
-// The scan follows parseKeywordValueSettings in pgx v5.12.0's
-// pgconn/config.go, which matches libpq's keyword/value grammar (copied
-// rather than imported: pgx does not export it). A NUL byte anywhere fails
+// The scan follows ScanKeywords in pgx v5.14.1's
+// internal/connstring/keyword.go, which matches libpq's keyword/value grammar
+// (copied rather than imported: pgx does not export it). A NUL byte anywhere fails
 // the string. A key is read up to `=` and trimmed of surrounding whitespace;
 // an empty key or one with whitespace inside it fails the string. A value is
 // either a single-quoted string, which may contain whitespace and fails the
