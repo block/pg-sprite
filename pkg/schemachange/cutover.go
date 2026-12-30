@@ -291,8 +291,8 @@ func Cutover(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSess
 func checkDrain(ready CutoverReady, drain DrainFunc) error {
 	// INV: CO-1
 	if ready.live() && drain == nil {
-		return refuse(CauseCutoverUndrained, nil, "verified shadow proof for %s.%s was minted by a live pass, and no drain was supplied to apply the stream's changes since under the swap lock",
-			ready.built.Schema(), ready.built.SourceTable())
+		return refuse(CauseCutoverUndrained, nil, "%s for %s.%s was minted by a live pass, and no drain was supplied to apply the stream's changes since under the swap lock",
+			ready.liveProof(), ready.built.Schema(), ready.built.SourceTable())
 	}
 	return nil
 }

@@ -49,6 +49,16 @@ func (r CutoverReady) live() bool {
 	return false
 }
 
+// liveProof names, for the undrained refusal, the proof a live pass
+// minted: a plain table's one proof, or at least one of a tree's leaf
+// proofs, some of which a quiesced pass may have minted.
+func (r CutoverReady) liveProof() string {
+	if r.built.target.Tree() {
+		return "at least one verified leaf proof"
+	}
+	return "the verified shadow proof"
+}
+
 // checkReadyProofs re-checks the data proofs a ready proof carries before
 // any connection opens: a tree's leaf proofs as GateCutoverTree checked
 // them, a plain table's proof as GateCutover did.
