@@ -31,7 +31,10 @@ import (
 // release renders for the statement's bound: the server prints that
 // expression differently, so it is not compared, and a CHECK of another
 // expression created under the reserved name is listed and dropped as the
-// proof, as the flow itself would take it. Any other CHECK on the table
+// proof, as the flow itself would take it. When nothing holds the DEFAULT
+// partition's reserved name, a CHECK under the name a release that deparsed
+// every key expression derives is taken for it (attach_proof_deparsed.go).
+// Any other CHECK on the table
 // under the bound proof's reserved prefix is taken as a bound proof an
 // earlier attach of the table left, as the flow drops it before it adds its
 // own. A NOT NULL helper is taken by a

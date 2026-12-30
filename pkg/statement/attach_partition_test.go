@@ -120,25 +120,53 @@ func TestAttachedPartitionIgnoresOtherStatements(t *testing.T) {
 	}
 }
 
-// A partition key as pg_get_partkeydef prints it: columns by name, an
-// expression as the deparser renders its node, and an explicit COLLATE or
-// operator class flagged.
+// A partition key as pg_get_partkeydef prints it: columns by name, a plain
+// expression as the server printed it, even one the deparser cannot print
+// back as it parsed, such as an element of an array built from the row,
+// and an explicit COLLATE or operator class flagged.
 func TestPartitionKeyReadsColumnsAndExpressions(t *testing.T) {
-	strategy, elems, err := statement.PartitionKey(`RANGE (tenant_id, "Day", ((a + b)), lower(name), date_trunc('day'::text, ts))`)
+	strategy, elems, err := statement.PartitionKey(`RANGE (tenant_id, "Day", ((a + b)), lower(name), date_trunc('day'::text, ts), ((ARRAY[a, b])[1]))`)
 	require.NoError(t, err)
 	assert.Equal(t, statement.PartitionByRange, strategy)
 	assert.Equal(t, []statement.PartitionKeyElem{
 		{Column: "tenant_id"},
 		{Column: "Day"},
-		{Expression: "a + b"},
+		{Expression: "((a + b))"},
 		{Expression: "lower(name)"},
 		{Expression: "date_trunc('day'::text, ts)"},
+		{Expression: "((ARRAY[a, b])[1])"},
 	}, elems)
 
 	strategy, elems, err = statement.PartitionKey(`LIST (region COLLATE "C" text_pattern_ops)`)
 	require.NoError(t, err)
 	assert.Equal(t, statement.PartitionByList, strategy)
 	assert.Equal(t, []statement.PartitionKeyElem{{Column: "region", Collated: true, OpClass: true}}, elems)
+}
+
+// A collated key expression the deparser cannot print back, such as an
+// element of an array built from the row, is refused with its own sentinel.
+func TestPartitionKeyRefusesACollatedExpressionTheDeparserCannotRoundTrip(t *testing.T) {
+	_, _, err := statement.PartitionKey(`RANGE (((ARRAY[word, word])[1]) COLLATE "C")`)
+	require.ErrorIs(t, err, statement.ErrKeyExpressionRendering)
+	assert.NotErrorIs(t, err, statement.ErrConversionRendering)
+}
+
+// A plain key expression as PartitionKey reads it renders through the
+// deparser as a key with a COLLATE or operator class reads: the printed
+// parentheses go, and the deparser's own spelling comes in.
+func TestDeparsedKeyExpression(t *testing.T) {
+	for printed, want := range map[string]string{
+		"((a + b))":            "a + b",
+		"((created_at)::date)": "created_at::date",
+		"lower(name)":          "lower(name)",
+		"(CASE WHEN (a > 0) THEN 'p'::text ELSE 'n'::text END)": "CASE WHEN a > 0 THEN 'p'::text ELSE 'n'::text END",
+	} {
+		got, err := statement.DeparsedKeyExpression(printed)
+		require.NoError(t, err, printed)
+		assert.Equal(t, want, got, printed)
+	}
+	_, err := statement.DeparsedKeyExpression("((ARRAY[a, b])[1])")
+	require.ErrorIs(t, err, statement.ErrKeyExpressionRendering)
 }
 
 // A key expression that names a COLLATE or an operator class keeps its

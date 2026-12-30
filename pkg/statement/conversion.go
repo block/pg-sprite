@@ -75,7 +75,7 @@ func ColumnConversions(sql string) (map[string]string, error) {
 		if foreign, ok := foreignColumnReference(using, cmd.GetName()); ok {
 			return nil, fmt.Errorf("%w: USING of column %s refers to %s; the expression may name only %s, unqualified", ErrConversionForeignColumn, cmd.GetName(), foreign, cmd.GetName())
 		}
-		expr, err := renderExpression(using)
+		expr, err := renderExpression(using, ErrConversionRendering)
 		if err != nil {
 			return nil, fmt.Errorf("render USING expression of column %s: %w", cmd.GetName(), err)
 		}
@@ -86,26 +86,28 @@ func ColumnConversions(sql string) (map[string]string, error) {
 
 // renderExpression renders an expression node as SQL text by deparsing it
 // as the one target of a SELECT, then proves the text by parsing it back
-// the same way and rendering it again: the two renderings must agree.
-func renderExpression(expr *pganalyze.Node) (string, error) {
+// the same way and rendering it again: the two renderings must agree. A
+// rendering that does not come back is unrendered, the sentinel of the
+// caller's kind of expression.
+func renderExpression(expr *pganalyze.Node, unrendered error) (string, error) {
 	rendered, err := deparseOne(selectOf(expr))
 	if err != nil {
 		return "", err
 	}
 	text, ok := strings.CutPrefix(rendered, selectPrefix)
 	if !ok {
-		return "", fmt.Errorf("%w: rendered as %q", ErrConversionRendering, rendered)
+		return "", fmt.Errorf("%w: rendered as %q", unrendered, rendered)
 	}
 	reparsed, err := parseSingle(selectPrefix + text)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrConversionRendering, err)
+		return "", fmt.Errorf("%w: %w", unrendered, err)
 	}
 	again, err := deparseOne(reparsed)
 	if err != nil {
 		return "", err
 	}
 	if again != rendered {
-		return "", fmt.Errorf("%w: %q re-renders as %q", ErrConversionRendering, rendered, again)
+		return "", fmt.Errorf("%w: %q re-renders as %q", unrendered, rendered, again)
 	}
 	return text, nil
 }

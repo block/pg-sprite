@@ -81,6 +81,58 @@ func TestAttachPartitionOnlineProvesAKeyWithANonDefaultColumnCollation(t *testin
 	})
 }
 
+// A key expression the deparser cannot print back as it parsed, such as an
+// element of an array built from the row, is read through the deparser when
+// the key names a COLLATE, because the grammar holds the clause inside the
+// printed span. Its text cannot be proven, so the attach is refused as
+// unprovable before it adds anything.
+func TestAttachPartitionOnlineRefusesACollatedKeyExpressionTheDeparserCannotRoundTrip(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.words (
+				id bigint,
+				word text
+			) PARTITION BY RANGE ((((ARRAY[word, word])[1])) COLLATE "C");
+			CREATE TABLE %[1]s.words_default PARTITION OF %[1]s.words DEFAULT;
+			CREATE TABLE %[1]s.words_a_to_m (
+				id bigint,
+				word text
+			)`)
+		f.requireRefusedAsUnprovable(t, "words", "words_a_to_m", "words_default", `ALTER TABLE %[1]s.words
+			ATTACH PARTITION words_a_to_m
+			FOR VALUES FROM ('a') TO ('m')`)
+	})
+}
+
+// A key expression the deparser cannot print back as it parsed, such as an
+// element of an array built from the row, is read as the server printed it
+// when the key names no COLLATE or operator class, so the attach proves it
+// as it does any other key expression: the DEFAULT partition's 150 lies
+// outside the new range, and neither table is scanned.
+func TestAttachPartitionOnlineProvesAKeyExpressionTheDeparserCannotRoundTrip(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.readings (
+				id bigint,
+				level int
+			) PARTITION BY RANGE (((ARRAY[level, level])[1]));
+			CREATE TABLE %[1]s.readings_default PARTITION OF %[1]s.readings DEFAULT;
+			INSERT INTO %[1]s.readings VALUES (1, 150);
+			CREATE TABLE %[1]s.readings_low (
+				id bigint,
+				level int
+			);
+			INSERT INTO %[1]s.readings_low VALUES (2, 10), (3, 99)`)
+
+		f.requireAttachesWithoutAScan(t, "readings", "readings_low", "readings_default", `ALTER TABLE %[1]s.readings
+			ATTACH PARTITION readings_low
+			FOR VALUES FROM (0) TO (100)`,
+			"FOR VALUES FROM (0) TO (100)")
+	})
+}
+
 // A numeric(10,2) key takes its bound values at the column's typmod, so the
 // server rounds the upper bound 100.005 to 100.01; the proofs, cast to the
 // same type, imply the rounded bound.

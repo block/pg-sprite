@@ -30,6 +30,13 @@ func requireProofsOfBound(ctx context.Context, q querier, t attachPartitionTarge
 	if err != nil {
 		return nil, err
 	}
+	took, err := t.tookDeparsedDefaultProof(ctx, q, key, bound)
+	if err != nil {
+		return nil, err
+	}
+	if took {
+		exclusion = t.deflt.expr
+	}
 	if err := t.requireProofsOf(check, exclusion); err != nil {
 		return nil, err
 	}
