@@ -145,7 +145,7 @@ func TestRunPartitionedIndexRefusesAnIndexBuiltOnAnotherTable(t *testing.T) {
 	var oid uint32
 	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT $1::regclass::oid`, f.schema+"."+onEU).Scan(&oid))
 
-	_, err := fl.readBuiltIndex(t.Context(), us, onEU, oid)
+	_, err := readBuiltIndex(t.Context(), fl.tx, us, onEU, oid)
 
 	require.ErrorIs(t, err, ErrInvariantViolation)
 	assert.Contains(t, err.Error(), f.schema+".orders_us")

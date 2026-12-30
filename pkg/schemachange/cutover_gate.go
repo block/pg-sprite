@@ -21,7 +21,8 @@ import (
 // catalog, and the facts the swap itself needs — which shadow dependent
 // takes which source name (D8) and which sequences change owner (D5) — were
 // read in the same transaction. Its constructor is private: only GateCutover
-// mints one, and the cutover accepts nothing else.
+// mints one for a plain table and GateCutoverTree one for a partition
+// tree, and Cutover swaps either.
 type CutoverReady struct {
 	built      BuiltShadow
 	verified   checksum.VerifiedShadow

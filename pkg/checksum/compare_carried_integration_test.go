@@ -16,7 +16,6 @@ import (
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/decode"
 	"github.com/block/pg-sprite/pkg/preflight"
-	"github.com/block/pg-sprite/pkg/schemachange"
 )
 
 // The compares below run the way the swap runs them: a live pass leaves
@@ -39,7 +38,7 @@ const touchOrders = `
 // each time the pass asks how far the catch-up has confirmed, so the keys
 // read changed at every reread while the stand-in position claims
 // everything is confirmed.
-func (f verifierFixture) leaveForSwap(t *testing.T, target preflight.CopySwapTarget, shadow schemachange.BuiltShadow, lock *dbconn.TableLockSession, touch string, keys ...int64) checksum.VerifiedShadow {
+func (f verifierFixture) leaveForSwap(t *testing.T, target preflight.CopySwapTarget, shadow copier.Shadow, lock *dbconn.TableLockSession, touch string, keys ...int64) checksum.VerifiedShadow {
 	t.Helper()
 	rewrite := func() {
 		_, err := f.pool.Exec(t.Context(), strings.ReplaceAll(touch, "%s", f.schema), keys)
@@ -75,7 +74,7 @@ func (f verifierFixture) begin(t *testing.T) pgx.Tx {
 
 // stilled opens a swap's transaction and takes ACCESS EXCLUSIVE on the
 // source and the shadow in it, as the swap does before it compares.
-func (f verifierFixture) stilled(t *testing.T, shadow schemachange.BuiltShadow) pgx.Tx {
+func (f verifierFixture) stilled(t *testing.T, shadow copier.Shadow) pgx.Tx {
 	t.Helper()
 	tx := f.begin(t)
 	source := pgx.Identifier{f.schema, shadow.SourceTable()}.Sanitize()
