@@ -246,6 +246,64 @@ func TestExecuteDropTableWaitsOutsideTheLockQueueWhileAReaderHoldsTheTable(t *te
 	assert.False(t, relationExists(t, pool, schema, "t"))
 }
 
+// The purge of a quarantine waits outside the lock queue the same way while
+// a reader holds the quarantined table, so writers are not held behind it,
+// and drops the table once the reader ends.
+func TestExecutePurgeQuarantineWaitsOutsideTheLockQueueWhileAReaderHoldsTheTable(t *testing.T) {
+	pool, schema := newPool(t)
+	createCounterTable(t, pool, schema)
+	quarantine := schema + "_q1"
+	quarantineForRestore(t, pool, schema, "t", quarantine)
+	reader, _ := openReader(t, pool, quarantine)
+
+	wide := executor.Budget{LockTimeout: 2 * time.Second, StatementTimeout: 5 * time.Second}
+	done := make(chan error, 1)
+	var workers sync.WaitGroup
+	workers.Go(func() {
+		done <- executor.ExecutePurgeQuarantine(t.Context(), pool, schema, "t", quarantine, wide, executor.DefaultRetryPolicy())
+	})
+	t.Cleanup(workers.Wait)
+
+	for range 5 {
+		require.NoError(t, writeUnderTightLockBudget(t, pool, quarantine),
+			"a write must not queue behind the purge while it waits for the reader")
+		assert.False(t, queuedExclusiveRequest(t, pool, quarantine))
+		time.Sleep(100 * time.Millisecond)
+	}
+	require.NoError(t, reader.Rollback(t.Context()))
+	require.NoError(t, awaitRun(t, done))
+	assert.False(t, schemaExists(t, pool, quarantine))
+}
+
+// The restore of a quarantined table waits outside the lock queue the same
+// way while a reader holds the quarantined table, and moves the table back
+// once the reader ends.
+func TestExecuteRestoreQuarantinedTableWaitsOutsideTheLockQueueWhileAReaderHoldsTheTable(t *testing.T) {
+	pool, schema := newPool(t)
+	createCounterTable(t, pool, schema)
+	quarantine := schema + "_q1"
+	keys := quarantineForRestore(t, pool, schema, "t", quarantine)
+	reader, _ := openReader(t, pool, quarantine)
+
+	wide := executor.Budget{LockTimeout: 2 * time.Second, StatementTimeout: 5 * time.Second}
+	done := make(chan error, 1)
+	var workers sync.WaitGroup
+	workers.Go(func() {
+		done <- executor.ExecuteRestoreQuarantinedTable(t.Context(), pool, schema, "t", quarantine, keys, wide, executor.DefaultRetryPolicy())
+	})
+	t.Cleanup(workers.Wait)
+
+	for range 5 {
+		require.NoError(t, writeUnderTightLockBudget(t, pool, quarantine),
+			"a write must not queue behind the restore while it waits for the reader")
+		assert.False(t, queuedExclusiveRequest(t, pool, quarantine))
+		time.Sleep(100 * time.Millisecond)
+	}
+	require.NoError(t, reader.Rollback(t.Context()))
+	require.NoError(t, awaitRun(t, done))
+	assert.True(t, relationExists(t, pool, schema, "t"))
+}
+
 // A reviewed table drop reports its wait outside the lock queue to progress
 // while a reader holds the table, naming the reader, so an operator can see
 // what the drop waits for and cancel it. Cancelling the drop during that wait

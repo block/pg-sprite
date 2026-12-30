@@ -207,10 +207,13 @@ func TestDiffEnumTypeKeepsALabelTheFileDropped(t *testing.T) {
 }
 
 // An enum label advisory names its label as the literal a file lists it as,
-// quotes doubled, and an index advisory names its index.
+// quotes doubled, an index advisory names its index, and a renamed column
+// names its new name and the old one.
 func TestAdvisorySubject(t *testing.T) {
 	assert.Equal(t, `label 'it''s'`, Advisory{Kind: AdvisoryEnumLabelKept, Label: "it's"}.Subject())
 	assert.Equal(t, `index "orders_idx"`, Advisory{Kind: AdvisoryInvalidIndexUndeclared, Index: "orders_idx"}.Subject())
+	assert.Equal(t, `column "memo" (renamed from "note")`,
+		Advisory{Kind: AdvisoryRowTypeChange, Column: "memo", PreviousColumn: "note", Change: ColumnRenamed}.Subject())
 }
 
 // Diffing one type against another is a caller bug, refused rather than

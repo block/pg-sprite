@@ -34,6 +34,10 @@ type RowSecurityRequest struct {
 	// ExpectedFingerprint, and applying to the table definition's plan alone.
 	// It never reaches the row security, which this path does not change.
 	AllowDestructive string
+	// RefuseForeignKeys refuses the file whole, before anything is planned,
+	// when its table declares a foreign key; see
+	// RowSecurityForeignKeyVerdict. Off, foreign keys plan as usual.
+	RefuseForeignKeys bool
 }
 
 // RunDesiredWithRowSecurity converges an existing table onto a desired file
@@ -83,6 +87,11 @@ func RunDesiredWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, req RowS
 	// bound to a pinned plan, decided before any database work.
 	if err := checkDesiredAllowDestructive(req.AllowDestructive, req.ExpectedFingerprint); err != nil {
 		return DesiredResult{}, err
+	}
+	if req.RefuseForeignKeys {
+		if v, refused := RowSecurityForeignKeyVerdict(req.Desired); refused {
+			return DesiredResult{}.refused(plan.ForeignKeyRefusal(), v.Detail), nil
+		}
 	}
 	return holdRunLock(ctx, pool, opts, runLockHeldResult, DesiredResult.runLockLost,
 		func(ctx context.Context, lock *dbconn.RunLockSession) (DesiredResult, error) {

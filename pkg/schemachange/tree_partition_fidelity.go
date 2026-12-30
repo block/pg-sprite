@@ -12,10 +12,11 @@ import (
 // partitionFidelity is what a partition of a tree carries that CREATE
 // TABLE ... PARTITION OF does not give its shadow partition, and that the
 // shadow-partition-local refusal admits: its replica identity, DEFAULT or
-// FULL, its comment, and its effective grants. A partition's explicit
-// grants are refused, so its grants are its owner's defaults; its shadow
+// FULL, its table comment, and its effective table grants. Its shadow
 // partition is created under the owner's default privileges, which may
-// grant more, so the grants are reset to the source partition's. The
+// grant more or less than the partition does, so the grants are reset to
+// the source partition's; column grants are not carried, and the build
+// refuses a partition whose column grants differ from its shadow's. The
 // gated statement runs on the shadow root and changes none of these on a
 // partition, so a source partition and its shadow agree on them at every
 // point after the build.
