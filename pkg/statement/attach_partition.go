@@ -75,6 +75,12 @@ type AttachPartition struct {
 // partition bound or key of a shape this package does not know.
 var ErrUnexpectedPartitionBound = errors.New("unexpected partition bound or key shape")
 
+// ErrKeyExpressionRendering is returned when a partition key expression
+// read through the deparser does not come back as the expression it was
+// rendered from: such a key's text cannot be proven, so nothing is
+// rendered from it.
+var ErrKeyExpressionRendering = errors.New("partition key expression does not round-trip through the deparser")
+
 // AttachedPartition returns the ATTACH PARTITION a statement is. ok is false
 // for every other statement, including an ALTER TABLE with more than one
 // subcommand.
@@ -202,6 +208,12 @@ func boundDatum(n *pganalyze.Node) BoundDatum {
 // Collated, to compare the key under its collation, and not OpClass: the
 // operator class decides the operators the key compares with, which the
 // executor reads from the catalog.
+//
+// Expression comes in two shapes: a plain expression is the printed
+// span, with the parentheses the server printed around it, such as
+// `((a + b))`, and one with a COLLATE or operator class is the deparser's
+// rendering, with none, such as `a + b`. Parenthesize it before using it in
+// SQL: `a || b COLLATE "C"` binds the collation to b alone.
 type PartitionKeyElem struct {
 	Column     string
 	Expression string
@@ -256,9 +268,9 @@ func PartitionKey(keydef string) (PartitionStrategy, []PartitionKeyElem, error) 
 		case expr == nil:
 			// A column key: Column names it.
 		case elem.Collated || elem.OpClass:
-			text, err := renderExpression(expr)
+			text, err := renderExpression(expr, ErrKeyExpressionRendering)
 			if err != nil {
-				return "", nil, fmt.Errorf("%w: partition key %q: render a key expression: %w", ErrUnexpectedPartitionBound, keydef, err)
+				return "", nil, fmt.Errorf("partition key %q: render a key expression: %w", keydef, err)
 			}
 			elem.Expression = text
 		default:
@@ -275,6 +287,29 @@ func PartitionKey(keydef string) (PartitionStrategy, []PartitionKeyElem, error) 
 		elems = append(elems, elem)
 	}
 	return strategy, elems, nil
+}
+
+// DeparsedKeyExpression renders one key expression, as
+// PartitionKeyElem.Expression reads it, through the deparser, the way
+// PartitionKey renders an expression with a COLLATE or operator class: for
+// `((a + b))`, `a + b`. A release that rendered every key expression this
+// way named its proofs from this text, so a caller looking for what such a
+// release left renders the key with it. An expression the deparser cannot
+// render and read back is ErrKeyExpressionRendering.
+func DeparsedKeyExpression(expr string) (string, error) {
+	node, err := parseSingle(selectPrefix + expr)
+	if err != nil {
+		return "", fmt.Errorf("key expression %q: %w", expr, err)
+	}
+	targets := node.GetSelectStmt().GetTargetList()
+	if len(targets) != 1 {
+		return "", fmt.Errorf("%w: key expression %q is not one expression", ErrUnexpectedPartitionBound, expr)
+	}
+	text, err := renderExpression(targets[0].GetResTarget().GetVal(), ErrKeyExpressionRendering)
+	if err != nil {
+		return "", fmt.Errorf("key expression %q: %w", expr, err)
+	}
+	return text, nil
 }
 
 // keyExpressionText cuts one plain key expression from the printed key,

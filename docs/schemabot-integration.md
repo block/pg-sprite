@@ -1391,11 +1391,14 @@ before it adds anything:
 
 - a column of a composite type, or of a domain over one;
 - a column under a nondeterministic collation;
-- a collatable column under hash partitioning.
+- a collatable column under hash partitioning;
+- a key expression that names a `COLLATE` or an operator class and that the parser's deparser
+  cannot print back as it parsed it, such as `RANGE (((ARRAY[word, word])[1]) COLLATE "C")`.
 
 A plain key column or a key expression that names a `COLLATE` or a non-default operator class
-is proven, not refused: a host that pre-screens such keys, routes them to a blocking attach, or
-caches them as not attachable online can drop that branch.
+is proven, not refused, except for the last case above: a host that pre-screens such keys,
+routes them to a blocking attach, or caches them as not attachable online can drop that branch
+and match `attach-partition-bound-unprovable` instead.
 
 #### Abandoning a stopped attach
 

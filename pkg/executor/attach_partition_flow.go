@@ -469,7 +469,9 @@ func (r attachResolved) attachTable() attachTable {
 // the list names exactly the CHECKs a run adds. A DEFAULT bound is proved
 // on the table alone: a parent that already has another DEFAULT partition
 // is refused, and the table itself as that partition, attached by an
-// earlier run, needs no exclusion.
+// earlier run, needs no exclusion. A DEFAULT partition's proof a release
+// that deparsed every key expression left is taken in place of this one's
+// (attachProof.adoptDeparsed).
 func deriveAttachBoundProofs(ctx context.Context, tx briefTx, r attachResolved, b statement.PartitionBound) (attachTable, attachProof, attachProof, error) {
 	table := r.attachTable()
 	if b.Default && r.deflt.oid != 0 && r.deflt.oid != r.table.oid {
@@ -482,6 +484,9 @@ func deriveAttachBoundProofs(ctx context.Context, tx briefTx, r attachResolved, 
 	var deflt attachProof
 	if r.deflt.oid != 0 && !b.Default {
 		deflt = attachProof{kind: attachProofDefault, tableOID: r.deflt.oid, schema: r.deflt.schema, table: r.deflt.name, expr: exclusion}
+		if deflt, err = deflt.adoptDeparsed(ctx, tx, r.parentOID, b); err != nil {
+			return table, attachProof{}, attachProof{}, err
+		}
 	}
 	return table, table.proof(attachProofBound, check, ""), deflt, nil
 }

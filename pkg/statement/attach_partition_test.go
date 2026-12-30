@@ -143,6 +143,32 @@ func TestPartitionKeyReadsColumnsAndExpressions(t *testing.T) {
 	assert.Equal(t, []statement.PartitionKeyElem{{Column: "region", Collated: true, OpClass: true}}, elems)
 }
 
+// A collated key expression the deparser cannot print back, such as an
+// element of an array built from the row, is refused with its own sentinel.
+func TestPartitionKeyRefusesACollatedExpressionTheDeparserCannotRoundTrip(t *testing.T) {
+	_, _, err := statement.PartitionKey(`RANGE (((ARRAY[word, word])[1]) COLLATE "C")`)
+	require.ErrorIs(t, err, statement.ErrKeyExpressionRendering)
+	assert.NotErrorIs(t, err, statement.ErrConversionRendering)
+}
+
+// A plain key expression as PartitionKey reads it renders through the
+// deparser as a key with a COLLATE or operator class reads: the printed
+// parentheses go, and the deparser's own spelling comes in.
+func TestDeparsedKeyExpression(t *testing.T) {
+	for printed, want := range map[string]string{
+		"((a + b))":            "a + b",
+		"((created_at)::date)": "created_at::date",
+		"lower(name)":          "lower(name)",
+		"(CASE WHEN (a > 0) THEN 'p'::text ELSE 'n'::text END)": "CASE WHEN a > 0 THEN 'p'::text ELSE 'n'::text END",
+	} {
+		got, err := statement.DeparsedKeyExpression(printed)
+		require.NoError(t, err, printed)
+		assert.Equal(t, want, got, printed)
+	}
+	_, err := statement.DeparsedKeyExpression("((ARRAY[a, b])[1])")
+	require.ErrorIs(t, err, statement.ErrKeyExpressionRendering)
+}
+
 // A key expression that names a COLLATE or an operator class keeps its
 // text: the grammar holds the clause apart from the expression's node, so
 // Expression is the expression alone and the clause is only flagged.

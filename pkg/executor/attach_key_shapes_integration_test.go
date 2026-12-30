@@ -82,6 +82,30 @@ func TestAttachPartitionOnlineProvesAKeyWithANonDefaultColumnCollation(t *testin
 }
 
 // A key expression the deparser cannot print back as it parsed, such as an
+// element of an array built from the row, is read through the deparser when
+// the key names a COLLATE, because the grammar holds the clause inside the
+// printed span. Its text cannot be proven, so the attach is refused as
+// unprovable before it adds anything.
+func TestAttachPartitionOnlineRefusesACollatedKeyExpressionTheDeparserCannotRoundTrip(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.words (
+				id bigint,
+				word text
+			) PARTITION BY RANGE ((((ARRAY[word, word])[1])) COLLATE "C");
+			CREATE TABLE %[1]s.words_default PARTITION OF %[1]s.words DEFAULT;
+			CREATE TABLE %[1]s.words_a_to_m (
+				id bigint,
+				word text
+			)`)
+		f.requireRefusedAsUnprovable(t, "words", "words_a_to_m", "words_default", `ALTER TABLE %[1]s.words
+			ATTACH PARTITION words_a_to_m
+			FOR VALUES FROM ('a') TO ('m')`)
+	})
+}
+
+// A key expression the deparser cannot print back as it parsed, such as an
 // element of an array built from the row, is read as the server printed it
 // when the key names no COLLATE or operator class, so the attach proves it
 // as it does any other key expression: the DEFAULT partition's 150 lies
