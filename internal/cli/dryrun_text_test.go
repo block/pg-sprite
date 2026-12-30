@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -17,6 +18,12 @@ import (
 	"github.com/block/pg-sprite/pkg/suggest"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
+
+// writeDryRunText renders report for a dry run that took no copy-and-swap
+// flags.
+func writeDryRunText(out io.Writer, pal palette, report plan.Report) error {
+	return writeDryRunTextWithCopySwapFlags(out, pal, report, copySwapRunFlags{})
+}
 
 // The text rendering is this renderer's own unit test: the layout below is
 // the reviewed shape of the human dry-run report, so the substitution case
