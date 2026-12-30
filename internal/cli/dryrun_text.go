@@ -26,21 +26,16 @@ const suggestReportURL = "https://github.com/block/pg-sprite/blob/main/docs/sugg
 // greppable as one line.
 const dryRunTextWidth = 74
 
-// writeDryRunText renders the routed dry-run plan in the compiler-diagnostic
-// grammar, one labeled entry per finding: the label (severity[code]:) on its
-// own line, the content indented beneath it, a blank line between entries.
-// The typed reason is the rule code, each code gets a doc anchor, and the
-// report closes with a plan summary. Display only — the JSON report is the
-// machine contract. The codes are the same typed values the JSON report
-// carries, so the prose cross-references automation and
-// docs/postgres-online-ddl-reference.md#dry-run-diagnostic-codes.
-func writeDryRunText(out io.Writer, pal palette, report plan.Report) error {
-	return writeDryRunTextWithCopySwapFlags(out, pal, report, copySwapRunFlags{})
-}
-
-// writeDryRunTextWithCopySwapFlags is writeDryRunText for a dry run that
-// took copy-and-swap flags: flags is the policy it took, which a plan that
-// runs a statement through copy-and-swap names.
+// writeDryRunTextWithCopySwapFlags renders the routed dry-run plan in the
+// compiler-diagnostic grammar, one labeled entry per finding: the label
+// (severity[code]:) on its own line, the content indented beneath it, a blank
+// line between entries. The typed reason is the rule code, each code gets a
+// doc anchor, and the report closes with a plan summary. Display only — the
+// JSON report is the machine contract. The codes are the same typed values
+// the JSON report carries, so the prose cross-references automation and
+// docs/postgres-online-ddl-reference.md#dry-run-diagnostic-codes. flags is
+// the copy-and-swap policy the dry run took, which a plan that runs a
+// statement through copy-and-swap names.
 func writeDryRunTextWithCopySwapFlags(out io.Writer, pal palette, report plan.Report, flags copySwapRunFlags) error {
 	w := &stickyWriter{out: out, pal: pal}
 	if report.CommentsRemoved {
