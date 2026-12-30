@@ -48,11 +48,12 @@ func requireDryRunRefusesLikeApply(t *testing.T, url, alter string) verdict.Verd
 }
 
 // A column retype that rewrites the table routes to copy-and-swap, whose
-// preflight refuses a partitioned parent before it builds anything: the
-// shadow table would be a plain table and the rename swap would strand the
-// partitions. The dry run must end in that same refusal, with the apply's
-// whole verdict, instead of an executable plan.
-func TestMigrateDryRunRefusesCopySwapOnPartitionedParentLikeApply(t *testing.T) {
+// preflight takes a partitioned parent as the root of a tree and copies it
+// leaf by leaf, chunked by one integer key. This tree's key is
+// (id, created), which the copy cannot chunk, so the preflight refuses it
+// before it builds anything. The dry run must end in that same refusal,
+// with the apply's whole verdict, instead of an executable plan.
+func TestMigrateDryRunRefusesCopySwapOnACompositeKeyPartitionedParentLikeApply(t *testing.T) {
 	url := testutil.StartPostgres(t)
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
 	require.NoError(t, err)
@@ -71,7 +72,7 @@ func TestMigrateDryRunRefusesCopySwapOnPartitionedParentLikeApply(t *testing.T) 
 
 	dryRun := requireDryRunRefusesLikeApply(t, url,
 		fmt.Sprintf("ALTER TABLE %s.events ALTER COLUMN note TYPE varchar(10)", schema))
-	assert.Equal(t, verdict.Cause(preflight.CopySwapCausePartitioned), dryRun.Cause)
+	assert.Equal(t, verdict.Cause(preflight.CopySwapCausePKUnsupported), dryRun.Cause)
 }
 
 // A partition and both ends of an inheritance tree are refused by the

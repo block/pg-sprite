@@ -61,6 +61,7 @@ var executingPackages = map[string][]string{
 	},
 	"schemachange": {
 		"CheckCopySwap",
+		"CheckCopySwapTree",
 		"CheckPool",
 		"ForecastRowRefusal",
 		"IsDataFault",

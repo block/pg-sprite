@@ -194,6 +194,20 @@ var migrateClaims = map[string]migrateClaim{
 		},
 		copyAndSwap: true,
 	},
+	"partitioned-tables-in-copy-and-swap": {
+		setup: `
+			CREATE TABLE %[1]s.events (
+				id  bigint PRIMARY KEY,
+				qty int
+			) PARTITION BY RANGE (id);
+			CREATE TABLE %[1]s.events_low PARTITION OF %[1]s.events
+				FOR VALUES FROM (0) TO (50);
+			CREATE TABLE %[1]s.events_high PARTITION OF %[1]s.events
+				FOR VALUES FROM (50) TO (200);
+			INSERT INTO %[1]s.events SELECT g, g FROM generate_series(1, 100) g`,
+		statements:  []string{`ALTER TABLE %[1]s.events ALTER COLUMN qty TYPE bigint`},
+		copyAndSwap: true,
+	},
 	"set-default-drop-default-drop-not-null": {
 		setup: `
 			CREATE TABLE %[1]s.accounts (

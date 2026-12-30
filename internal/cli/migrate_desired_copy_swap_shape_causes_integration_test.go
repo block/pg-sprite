@@ -136,8 +136,9 @@ func TestMigrateDesiredCopySwapShapeRefusalListsEveryCause(t *testing.T) {
 
 // A desired-state dry run reads a partitioned table's copy-and-swap
 // refusal at admission, as the run does, and its JSON result carries the
-// same causes: here FORCE ROW LEVEL SECURITY first, then the partitioned
-// parent, the trigger, and the publication. The dry run opens the route with
+// same causes: here FORCE ROW LEVEL SECURITY first, then the trigger and
+// the publication. The tree check admits a root as a partitioned table, so
+// no cause names it one. The dry run opens the route with
 // --copy-and-swap as the run does, so the two report the same result,
 // causes included. The server decodes WAL, so neither lists an advisory
 // environment cause.
@@ -175,7 +176,6 @@ func TestMigrateDesiredDryRunListsEveryCopySwapShapeCauseLikeTheRun(t *testing.T
 	}
 	assert.Equal(t, []string{
 		"copy-and-swap-force-rls",
-		"copy-and-swap-partitioned",
 		"copy-and-swap-triggers",
 		"copy-and-swap-publication-member",
 	}, causes)

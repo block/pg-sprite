@@ -15,7 +15,7 @@ PARTITION` from a table with a `DEFAULT` partition, a statement routed to copy-a
 `--copy-and-swap`, which keeps the preview route closed (cause `copy-and-swap-not-enabled`), or
 one routed there, with the route opened, that the route's preflight refuses under the dry run's
 own `--block-writes`, `--free-disk`, `--slot-lag-ceiling`, and `--restart`, which take the
-values the run with the same command line takes: a partitioned parent, a partition, or a
+values the run with the same command line takes: a partition or a
 member of an inheritance tree (cause
 `copy-and-swap-partitioned`, or `copy-and-swap-unlogged` or `copy-and-swap-force-rls` when the
 table is also UNLOGGED or forces row security), any other table shape the route does not
@@ -36,7 +36,7 @@ refusal result instead of a report when a planned statement routes to copy-and-s
 `--copy-and-swap` (cause `copy-and-swap-not-enabled`), or, with the route opened, when the
 route's preflight, which the run reads once against the live table before any planned statement
 runs and the dry run reads the same way under the run's `--free-disk` and `--slot-lag-ceiling`,
-refuses it: a table shape the route does not carry, such as a partitioned parent, a partition,
+refuses it: a table shape the route does not carry, such as a partition
 or a member of an inheritance tree (cause `copy-and-swap-partitioned`) or a trigger (cause
 `copy-and-swap-triggers`), every shape cause listed under `causes`; a role without the route's
 privileges; a server without logical decoding; or a shadow that would not fit the declared free

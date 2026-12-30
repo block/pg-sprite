@@ -196,12 +196,13 @@ func TestMigrateDesiredTableRefusesACopyWhileTheRouteIsClosed(t *testing.T) {
 }
 
 // A desired file that narrows a column of a partitioned table plans the
-// retype through copy-and-swap, whose preflight refuses a partitioned parent
-// at admission, before any statement runs. The dry run must end in that
-// same whole-plan refusal, plan included, instead of previewing a plan the
-// run turns down. Both open the route, and the run gives it free disk, so
-// the partition shape is what refuses it.
-func TestMigrateDesiredDryRunRefusesCopySwapOnPartitionedParentLikeApply(t *testing.T) {
+// retype through copy-and-swap, whose preflight takes the table as the
+// root of a tree but copies it chunked by one integer key, so it refuses
+// this tree's (id, created) key at admission, before any statement runs.
+// The dry run must end in that same whole-plan refusal, plan included,
+// instead of previewing a plan the run turns down. Both open the route,
+// and the run gives it free disk, so the key is what refuses it.
+func TestMigrateDesiredDryRunRefusesCopySwapOnACompositeKeyPartitionedParentLikeApply(t *testing.T) {
 	url := testutil.StartPostgres(t)
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
 	require.NoError(t, err)
@@ -238,7 +239,7 @@ func TestMigrateDesiredDryRunRefusesCopySwapOnPartitionedParentLikeApply(t *test
 	assert.Equal(t, verdict.OutcomeRefused, dryRun.Outcome)
 	assert.Equal(t, verdict.ReasonCopyAndSwapRefused, dryRun.Reason)
 	assert.Equal(t, verdict.ClassCapabilityBoundary, dryRun.Class)
-	assert.Equal(t, verdict.Cause(preflight.CopySwapCausePartitioned), dryRun.Cause)
+	assert.Equal(t, verdict.Cause(preflight.CopySwapCausePKUnsupported), dryRun.Cause)
 	assert.Empty(t, dryRun.Verdicts, "whole-plan admission runs no statement")
 	assert.Equal(t, applied, dryRun, "the dry run must report the refusal the run reports")
 }
@@ -247,7 +248,7 @@ func TestMigrateDesiredDryRunRefusesCopySwapOnPartitionedParentLikeApply(t *test
 // stands, and narrows a column, plans only the retype, which the run hands
 // to the same plan admission as a file without row security. The dry run
 // ends in the run's whole-plan copy-and-swap refusal there too.
-func TestMigrateDesiredRLSDryRunRefusesCopySwapOnPartitionedParentLikeApply(t *testing.T) {
+func TestMigrateDesiredRLSDryRunRefusesCopySwapOnACompositeKeyPartitionedParentLikeApply(t *testing.T) {
 	url := testutil.StartPostgres(t)
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
 	require.NoError(t, err)
@@ -285,7 +286,7 @@ func TestMigrateDesiredRLSDryRunRefusesCopySwapOnPartitionedParentLikeApply(t *t
 
 	assert.Equal(t, verdict.OutcomeRefused, dryRun.Outcome)
 	assert.Equal(t, verdict.ReasonCopyAndSwapRefused, dryRun.Reason)
-	assert.Equal(t, verdict.Cause(preflight.CopySwapCausePartitioned), dryRun.Cause)
+	assert.Equal(t, verdict.Cause(preflight.CopySwapCausePKUnsupported), dryRun.Cause)
 	assert.Equal(t, applied, dryRun, "the dry run must report the refusal the run reports")
 }
 

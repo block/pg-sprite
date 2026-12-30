@@ -84,6 +84,15 @@ type CopySwapOptions struct {
 	// already excludes them. Zero means no space, and refuses.
 	FreeDiskBytes int64
 
+	// MaxPartitions is the most leaf partitions a run on a partitioned
+	// table may copy: a tree with more is refused as
+	// copy-and-swap-partition-count before anything is built, since the
+	// swap renames every partition under one lock on the whole tree. Zero
+	// is preflight.DefaultMaxPartitions; a negative ceiling refuses. It has
+	// no bearing on a table that is not partitioned. The CLI sets it from
+	// --max-partitions.
+	MaxPartitions int
+
 	// KeepOld leaves the retained source under its derived _old name after
 	// the swap, for a rollback window the operator ends by hand. False
 	// drops it before the run reports done.
@@ -329,18 +338,26 @@ func (o CopySwapOptions) environment() preflight.CopySwapEnvironment {
 		LogicalDecoding:     o.BlockWrites == "",
 		FreeDiskBytes:       o.FreeDiskBytes,
 		SlotLagCeilingBytes: ceiling,
+		MaxPartitions:       o.MaxPartitions,
 	}
 }
 
-// checkCopySwap is the route's preflight for the table:
-// schemachange.CheckCopySwap under the options' environment, which asks a
-// resume only for the disk left to grow and checks a run that starts over
-// (Restart) as a fresh run. rows is the store the run reads its row
-// from, or a row the caller already read.
+// checkCopySwap is the route's preflight for the table under the
+// options' environment, which asks a resume only for the disk left to
+// grow and checks a run that starts over (Restart) as a fresh run: for the
+// root of a declarative partition tree, schemachange.CheckCopySwapTree,
+// held to the options' leaf ceiling; for any other table,
+// schemachange.CheckCopySwap, which refuses a partition and a member of an
+// inheritance tree as copy-and-swap-partitioned. rows is the store the run
+// reads its row from, or a row the caller already read.
 func checkCopySwap(ctx context.Context, pool *pgxpool.Pool, rows schemachange.CheckpointReader, schema, table string, o CopySwapOptions) (preflight.CopySwapTarget, error) {
 	start := schemachange.CopySwapResume
 	if o.Restart != "" {
 		start = schemachange.CopySwapRestart
+	}
+	target, err := schemachange.CheckCopySwapTree(ctx, pool, rows, schema, table, o.environment(), start)
+	if !errors.Is(err, preflight.ErrNotPartitionTree) {
+		return target, err
 	}
 	return schemachange.CheckCopySwap(ctx, pool, rows, schema, table, o.environment(), start)
 }
