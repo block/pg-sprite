@@ -23,9 +23,8 @@ import (
 //
 // A swapped partition tree's retained root is dropped the same way, and
 // its partitions, at every depth, go with it. The lock on the root locks
-// them too, and the drop is refused unless the partitions under it are
-// exactly the ones the swap retained, none of them with a detach pending
-// (confirmOldTree).
+// them too, and the drop is refused when a partition under it is one the
+// swap did not retain or one with a detach pending (confirmOldTree).
 func DropOldTable(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, swapped SwappedTable, opts Options) error {
 	if err := opts.validate(); err != nil {
 		return err
@@ -46,7 +45,12 @@ func DropOldTable(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLoc
 
 func dropOldTable(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, swapped SwappedTable, opts Options) error {
 	schema, old := swapped.Schema(), swapped.OldTable()
-	tx, err := pool.Begin(ctx)
+	// READ COMMITTED, whatever the server's default: the lock check runs
+	// before the lock wait, and a REPEATABLE READ or SERIALIZABLE snapshot
+	// taken by it would let the reads after the lock miss a table attached
+	// under the old root, or a relation put under the _old name, while the
+	// drop waited, and drop it.
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite})
 	if err != nil {
 		return fmt.Errorf("begin old table drop: %w", err)
 	}

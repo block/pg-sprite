@@ -5,6 +5,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -105,6 +106,98 @@ func TestDropOldTableRefusesARetainedPartitionWithADetachPending(t *testing.T) {
 	assert.Equal(t, schemachange.CausePartitionTreeDrift, schemachange.RefusalCauseOf(err))
 	assert.ErrorContains(t, err, "DETACH PARTITION ... CONCURRENTLY pending")
 	assert.True(t, f.relationExists(t, schemachange.OldName(f.schema, "events_low")), "the detaching partition is not dropped")
+}
+
+// A table attached under the retained root while the drop waits for its
+// lock is refused, even on a server whose default isolation is REPEATABLE
+// READ or SERIALIZABLE. The drop's lock check runs before the lock wait;
+// were the transaction to keep the snapshot that check took, the
+// partition read after the lock would miss the attach, and the drop would
+// take events_archive and its row with the retained tree. The drop runs at
+// READ COMMITTED, so the read after the lock sees what the lock froze
+// (ST-6).
+func TestDropOldTableUnderAStricterDefaultIsolationRefusesATableAttachedWhileItWaitedForTheLock(t *testing.T) {
+	for _, isolation := range []string{"repeatable read", "serializable"} {
+		t.Run(isolation, func(t *testing.T) {
+			f := newShadowFixture(t)
+			s, swapped := f.swapEventsTree(t)
+			f.exec(t, `
+				CREATE TABLE %s.events_archive (
+					id bigint PRIMARY KEY,
+					note varchar(20) NOT NULL
+				)`)
+			f.exec(t, `INSERT INTO %s.events_archive VALUES (3500, 'kept')`)
+			stricter := f.isolationPool(t, isolation)
+
+			// The attach holds a lock on the retained root until it
+			// commits, so the drop's ACCESS EXCLUSIVE waits behind it after
+			// the drop's first statement ran.
+			attacher, err := f.pool.Begin(t.Context())
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				// Redundant safety closer: the attacher commits below, so
+				// this returns the guaranteed ErrTxClosed.
+				_ = attacher.Rollback(context.WithoutCancel(t.Context()))
+			})
+			_, err = attacher.Exec(t.Context(), `ALTER TABLE `+f.oldName("events")+` ATTACH PARTITION `+pgx.Identifier{f.schema, "events_archive"}.Sanitize()+` FOR VALUES FROM (3000) TO (4000)`)
+			require.NoError(t, err)
+
+			dropDone := make(chan error, 1)
+			go func() {
+				dropDone <- schemachange.DropOldTable(t.Context(), stricter, s.lock, swapped, schemachange.Options{LockTimeout: 14 * time.Second})
+			}()
+			const dropWaits = 10 * time.Second
+			require.Eventually(t, func() bool { return f.backendWaitingOnLock(t, "LOCK TABLE %") }, dropWaits, 20*time.Millisecond)
+			require.NoError(t, attacher.Commit(t.Context()))
+			err = <-dropDone
+
+			assert.Equal(t, schemachange.CausePartitionTreeDrift, schemachange.RefusalCauseOf(err))
+			assert.ErrorContains(t, err, f.schema+".events_archive (relation")
+			assert.True(t, f.relationExists(t, "events_archive"), "the attached table is not dropped")
+			assert.True(t, f.relationExists(t, schemachange.OldName(f.schema, "events")), "the retained tree is not dropped")
+		})
+	}
+}
+
+// A retained partition detached since the swap is no longer under the
+// root, so dropping the root does not drop it: the drop takes the rest of
+// the retained tree and leaves events_low a table of its own with its
+// 1000 rows, which is what an operator detaching it wanted.
+func TestDropOldTableLeavesARetainedPartitionDetachedSinceTheSwap(t *testing.T) {
+	f := newShadowFixture(t)
+	s, swapped := f.swapEventsTree(t)
+	f.exec(t, `ALTER TABLE `+f.oldName("events")+` DETACH PARTITION `+f.oldName("events_low"))
+
+	require.NoError(t, schemachange.DropOldTable(t.Context(), f.pool, s.lock, swapped, schemachange.Options{}))
+	assert.False(t, f.relationExists(t, schemachange.OldName(f.schema, "events")), "the retained root is dropped")
+	assert.False(t, f.relationExists(t, schemachange.OldName(f.schema, "events_high_a")), "a retained partition still under it goes with it")
+	var rows int
+	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT count(*) FROM `+f.oldName("events_low")).Scan(&rows))
+	assert.Equal(t, 1000, rows, "the detached partition keeps its rows")
+}
+
+// A partitioned table with no partitions swaps like any tree, and its
+// swap records that it retained none, which the drop tells apart from a
+// proof that records no partitions at all: the retained root is dropped.
+func TestDropOldTableDropsTheRetainedRootOfATreeWithNoPartitions(t *testing.T) {
+	f := newShadowFixture(t)
+	f.exec(t, `
+		CREATE TABLE %s.events (
+			id bigint PRIMARY KEY,
+			note varchar(20) NOT NULL
+		) PARTITION BY RANGE (id)`)
+	target := f.proveTree(t, "events", 0)
+	lock := f.lock(t, "events")
+	built := f.buildEventsTree(t, target, lock)
+	require.Empty(t, built.Leaves())
+	ready, err := schemachange.GateCutoverTree(t.Context(), f.pool, lock, built, nil, schemachange.Options{})
+	require.NoError(t, err)
+	swapped, err := schemachange.Cutover(t.Context(), f.pool, lock, ready, nil, schemachange.CutoverOptions{})
+	require.NoError(t, err)
+
+	require.NoError(t, schemachange.DropOldTable(t.Context(), f.pool, lock, swapped, schemachange.Options{}))
+	assert.False(t, f.relationExists(t, schemachange.OldName(f.schema, "events")), "the retained root is dropped")
+	assert.Equal(t, built.ShadowOID(), f.relationOID(t, "events"), "the shadow root is live")
 }
 
 // A tree's swap whose COMMIT the client never hears back from is settled by

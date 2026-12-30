@@ -14,9 +14,13 @@ import (
 // retainedPartitions is the OID of every partition of built's source tree,
 // at every depth, in the order its proof lists them: what the swap left
 // under the old root, and what dropping the old root drops with it. It is
-// nil for a plain table.
+// nil for a plain table, and empty, not nil, for a tree with no partitions,
+// so the drop can tell that tree from a proof that records none.
 func retainedPartitions(built BuiltShadow) []uint32 {
-	var oids []uint32
+	if !built.target.Tree() {
+		return nil
+	}
+	oids := make([]uint32, 0, len(built.tree.partitions))
 	for _, p := range built.tree.partitions {
 		oids = append(oids, p.sourceOID)
 	}
@@ -32,12 +36,14 @@ type oldPartition struct {
 }
 
 // confirmOldTree refuses, under the lock on the retained root, an old
-// relation whose partitions are not the ones the swap retained. DROP TABLE
-// of a partitioned root drops every partition under it, so a table
-// attached under the old root since the swap would be dropped with rows
-// nothing copied, and a partition whose DETACH PARTITION ... CONCURRENTLY
-// began since the swap is one an operator was keeping as a table of its
-// own (partition-tree-drift). A partitioned old relation the proof records
+// relation holding a partition the drop must not take. DROP TABLE of a
+// partitioned root drops every partition under it, so a table attached
+// under the old root since the swap would be dropped with rows nothing
+// copied, and a partition whose DETACH PARTITION ... CONCURRENTLY began
+// since the swap is one an operator was keeping as a table of its own
+// (partition-tree-drift). A retained partition no longer under the root,
+// detached or dropped since the swap, is not dropped, so it does not
+// refuse. A partitioned old relation the proof records
 // no partitions for is a tree's proof InspectSwapped re-derived, which
 // cannot say what the swap retained, and is refused as a proof mismatch;
 // a plain table the proof records partitions for is the same mismatch the
@@ -63,15 +69,14 @@ func confirmOldTree(ctx context.Context, tx pgx.Tx, swapped SwappedTable) error 
 	}
 	if drift := oldTreeDrift(swapped.oldPartitions, now); len(drift) > 0 {
 		// INV: ST-6
-		return refuse(CausePartitionTreeDrift, nil, "the retained tree %s.%s changed since the swap, so dropping it would drop more than the swap retained: %s; "+
-			"finish or undo the change, or drop the retained tree by hand once its rows are no longer needed", schema, old, strings.Join(drift, "; "))
+		return refuse(CausePartitionTreeDrift, nil, "the retained tree %s.%s holds partitions the swap did not leave there, so dropping it would drop more than the swap retained: %s; "+
+			"detach each table attached since the swap, and finish each pending detach with DETACH PARTITION ... FINALIZE, then drop the retained tree again", schema, old, strings.Join(drift, "; "))
 	}
 	return nil
 }
 
 // oldTreeDrift describes each partition under the retained root that the
-// swap did not retain or whose detach is pending, and each retained one
-// no longer under it.
+// swap did not retain or whose detach is pending.
 func oldTreeDrift(retained []uint32, now []oldPartition) []string {
 	var drift []string
 	for _, p := range now {
@@ -79,7 +84,7 @@ func oldTreeDrift(retained []uint32, now []oldPartition) []string {
 			drift = append(drift, change)
 		}
 	}
-	return append(drift, retainedGone(retained, now)...)
+	return drift
 }
 
 // partitionUnderOldRoot describes p when the swap did not retain it or its
@@ -92,17 +97,6 @@ func partitionUnderOldRoot(retained []uint32, p oldPartition) string {
 		return fmt.Sprintf("%s has a DETACH PARTITION ... CONCURRENTLY pending", p.name)
 	}
 	return ""
-}
-
-// retainedGone describes each retained partition no longer under the root.
-func retainedGone(retained []uint32, now []oldPartition) []string {
-	var gone []string
-	for _, oid := range retained {
-		if !slices.ContainsFunc(now, func(p oldPartition) bool { return p.oid == oid }) {
-			gone = append(gone, fmt.Sprintf("relation %d gone", oid))
-		}
-	}
-	return gone
 }
 
 // relationKind reads the relkind of relation oid.
