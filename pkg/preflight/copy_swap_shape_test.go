@@ -51,7 +51,7 @@ func TestRefuseCopySwapShapeRaisesEveryEnumeratedCause(t *testing.T) {
 		},
 		CopySwapCausePartitionDetachPending: func(f *copySwapShapeFacts) {
 			f.relkind = "p"
-			f.detachPendingPartitions = []string{"public.events_2024 of public.events"}
+			f.detachPendingPartitions = []string{"ALTER TABLE public.events DETACH PARTITION public.events_2024 FINALIZE"}
 		},
 		CopySwapCausePKUnsupported:      func(f *copySwapShapeFacts) { f.pkType = "uuid" },
 		CopySwapCauseReplicaIdentity:    func(f *copySwapShapeFacts) { f.replicaIdentity = "n" },

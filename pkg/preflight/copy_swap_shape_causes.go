@@ -174,14 +174,17 @@ func refusePartitionOwners(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 	}, true
 }
 
-// refuseDetachPendingPartitions refuses a tree with a partition left by a
-// DETACH PARTITION ... CONCURRENTLY that did not finish. PostgreSQL keeps
-// such a partition under its parent with its bound, but the tree no longer
-// reads or writes its rows, so the shadow tree is built without it and the
-// swap leaves it under the old tree, whose drop then refuses to drop the
-// table being detached. The detail names the statement that finishes each
-// detach; the next step names none, since a next step never asks the
-// operator to detach anything.
+// refuseDetachPendingPartitions refuses a tree with a partition whose
+// DETACH PARTITION ... CONCURRENTLY is pending: one still waiting for older
+// snapshots, or one that was cancelled or failed. PostgreSQL keeps such a
+// partition under its parent with its bound, but the tree no longer reads
+// or writes its rows, so the shadow tree is built without it and the swap
+// leaves it under the old tree, whose drop then refuses to drop the table
+// being detached. The detail prints, quoted, the statement that finishes
+// each detach, which the operator runs on the database: pg-sprite refuses
+// to run it. The next step names none, since a next step never asks the
+// operator to detach anything. A run already under way names its own shadow
+// tree, built while the partition was in the tree, so it needs --restart.
 func refuseDetachPendingPartitions(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 	n := len(f.detachPendingPartitions)
 	if n == 0 {
@@ -189,10 +192,10 @@ func refuseDetachPendingPartitions(f copySwapShapeFacts) (CopySwapShapeCause, bo
 	}
 	return CopySwapShapeCause{
 		Cause: CopySwapCausePartitionDetachPending,
-		Detail: fmt.Sprintf("%s left by a DETACH PARTITION ... CONCURRENTLY that did not finish: %s; ALTER TABLE parent DETACH PARTITION partition FINALIZE finishes it",
-			counted(n, "partition was", "partitions were"), strings.Join(f.detachPendingPartitions, ", ")),
+		Detail: fmt.Sprintf("%s a DETACH PARTITION ... CONCURRENTLY pending; if no detach is still running, run %s on the database directly, since pg-sprite does not run it: %s",
+			counted(n, "partition has", "partitions have"), pick(n, "this statement", "these statements"), strings.Join(f.detachPendingPartitions, "; ")),
 		NextStep: "the tree no longer reads " + pick(n, "that partition's", "those partitions'") + " rows, so copy-and-swap won't copy " +
-			pick(n, "it", "them") + "; finish the operation the detail names, then run the schema change again, or " + anotherWay,
+			pick(n, "it", "them") + "; once the statement the detail prints has run, run the schema change again, with --restart for a run that already built its shadow tree, or " + anotherWay,
 	}, true
 }
 

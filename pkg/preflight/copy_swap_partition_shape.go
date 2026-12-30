@@ -42,10 +42,11 @@ type copySwapPartitionFacts struct {
 	// leaves counts the ordinary-table partitions, at any depth: the leaves
 	// the route copies one by one.
 	leaves int64
-	// detachPending names each partition, at any depth, whose DETACH
-	// PARTITION ... CONCURRENTLY did not finish, as "schema.partition of
-	// schema.parent". It is read from pg_inherits, which keeps such a
-	// partition with inhdetachpending set.
+	// detachPending is, for each partition at any depth whose DETACH
+	// PARTITION ... CONCURRENTLY is pending, the statement that finishes it,
+	// quoted: ALTER TABLE parent DETACH PARTITION partition FINALIZE. It is
+	// read from pg_inherits, which keeps such a partition with
+	// inhdetachpending set.
 	detachPending []string
 }
 
@@ -207,7 +208,7 @@ const copySwapPartitionFactsSQL = `
 		            SELECT i.inhrelid, i.inhparent, i.inhdetachpending
 		              FROM pg_catalog.pg_inherits i JOIN below ON i.inhparent OPERATOR(pg_catalog.=) below.child
 		        )
-		        SELECT COALESCE(pg_catalog.array_agg(pg_catalog.concat(cn.nspname, '.', c.relname, ' of ', pn.nspname, '.', p.relname) ORDER BY cn.nspname, c.relname), '{}')
+		        SELECT COALESCE(pg_catalog.array_agg(pg_catalog.format('ALTER TABLE %I.%I DETACH PARTITION %I.%I FINALIZE', pn.nspname, p.relname, cn.nspname, c.relname) ORDER BY cn.nspname, c.relname), '{}')
 		          FROM below
 		          JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) below.child
 		          JOIN pg_catalog.pg_namespace cn ON cn.oid OPERATOR(pg_catalog.=) c.relnamespace

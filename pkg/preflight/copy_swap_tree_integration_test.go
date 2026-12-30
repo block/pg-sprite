@@ -3,6 +3,7 @@ package preflight_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -157,14 +158,14 @@ func TestCheckCopySwapTreeRefusesAPartitionAnotherRoleOwns(t *testing.T) {
 	assert.NoError(t, err, "the same tree is admitted once the root's owner owns every partition")
 }
 
-// A partition left by a DETACH PARTITION ... CONCURRENTLY that did not finish
-// is refused, named with its parent: the tree no longer reads its rows, so
+// A partition whose DETACH PARTITION ... CONCURRENTLY is pending is refused,
+// with the statement that finishes it printed, quoted: the tree no longer reads its rows, so
 // the shadow tree would leave it out and the swap would leave it under the
 // old tree, which the run could then not drop. The detach is cancelled by
 // its statement timeout while a repeatable-read reader of the tree holds a
-// snapshot it must wait out. The operator finishes it, and the tree without
-// that partition is admitted; that FINALIZE succeeds proves the detach was
-// pending.
+// snapshot it must wait out. The operator runs the printed statement as it
+// is, and the tree without that partition is admitted; that FINALIZE
+// succeeds proves the detach was pending.
 func TestCheckCopySwapTreeRefusesAPartitionWithADetachPending(t *testing.T) {
 	f := newCopySwapShapeFixture(t)
 	f.createEventsTree(t)
@@ -187,12 +188,16 @@ func TestCheckCopySwapTreeRefusesAPartitionWithADetachPending(t *testing.T) {
 	var shapeErr *preflight.UnsupportedCopySwapShapeError
 	require.ErrorAs(t, err, &shapeErr)
 	assert.Equal(t, preflight.CopySwapCausePartitionDetachPending, shapeErr.Cause)
-	assert.Equal(t, "1 partition was left by a DETACH PARTITION ... CONCURRENTLY that did not finish: "+
-		f.schema+".events_high_b of "+f.schema+".events_high; ALTER TABLE parent DETACH PARTITION partition FINALIZE finishes it",
+	finalize := "ALTER TABLE " + f.schema + ".events_high DETACH PARTITION " + f.schema + ".events_high_b FINALIZE"
+	assert.Equal(t, "1 partition has a DETACH PARTITION ... CONCURRENTLY pending; if no detach is still running, "+
+		"run this statement on the database directly, since pg-sprite does not run it: "+finalize,
 		shapeErr.Detail)
 	require.Len(t, shapeErr.Causes, 1)
 
-	f.exec(t, `ALTER TABLE %[1]s.events_high DETACH PARTITION %[1]s.events_high_b FINALIZE`)
+	_, printed, found := strings.Cut(shapeErr.Detail, "does not run it: ")
+	require.True(t, found, shapeErr.Detail)
+	_, err = f.pool.Exec(t.Context(), printed)
+	require.NoError(t, err, "the statement the detail prints runs as printed")
 	_, err = f.checkTree(t, "events", unlimitedDisk)
 	assert.NoError(t, err, "the tree is admitted once the detach is finished")
 }
