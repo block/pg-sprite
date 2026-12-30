@@ -66,7 +66,8 @@ func createShadowFor(ctx context.Context, tx pgx.Tx, target preflight.CopySwapTa
 
 // reproveShadowTree proves, after the gated statement ran on the shadow
 // root, that the shadow tree still pairs with the source tree as the build
-// left it, and returns the proof read now. A plain table's zero tree is
+// left it, with each shadow partition's grants still its source
+// partition's, and returns the proof read now. A plain table's zero tree is
 // returned as it is. The bounds and keys are read on the catalog's
 // search_path alone, as the build read them, so the comparison is between
 // the same renderings; the build session's search_path is set again after.
@@ -79,6 +80,9 @@ func reproveShadowTree(ctx context.Context, tx pgx.Tx, tree shadowTree, owner st
 	}
 	proved, err := proveShadowTree(ctx, tx, tree.schema, tree.root, tree.rootOID, owner, tree.sourcePartitions())
 	if err != nil {
+		return shadowTree{}, err
+	}
+	if err := requirePartitionGrants(ctx, tx, proved); err != nil {
 		return shadowTree{}, err
 	}
 	if err := setSearchPath(ctx, tx, tree.schema); err != nil {

@@ -177,6 +177,22 @@ func TestGateCutoverTreeRefusesAShadowPartitionReplacedAfterTheBuild(t *testing.
 	assert.ErrorContains(t, err, "shadow partition "+f.schema+"."+schemachange.ShadowName(f.schema, "events_low")+" is relation")
 }
 
+// The build gave each shadow partition its source partition's replica
+// identity, comment, and grants, and the swap puts the shadow partition
+// where the source one stood; a comment set on a source leaf after the
+// build would be lost, so the gate refuses the tree, naming the pair and
+// the fact (ST-5).
+func TestGateCutoverTreeRefusesAPartitionWhoseCommentChangedAfterTheBuild(t *testing.T) {
+	f := newShadowFixture(t)
+	s := f.stageEventsTree(t)
+	f.exec(t, `COMMENT ON TABLE %s.events_low IS 'events before 1000'`)
+
+	_, err := f.gateTree(t, s, s.leaves)
+	assert.Equal(t, schemachange.CauseFidelityDrift, schemachange.RefusalCauseOf(err))
+	assert.ErrorContains(t, err, "shadow partitions of "+f.schema+".events no longer mirror their source partitions: "+
+		f.schema+"."+schemachange.ShadowName(f.schema, "events_low")+" differs from "+f.schema+".events_low on comment")
+}
+
 // The swap gives each source partition its _old name; a relation already
 // wearing that name would fail the rename under the lock, so the gate
 // refuses it first (ST-5).
@@ -229,13 +245,14 @@ func TestGateCutoverTreeRefusesRowSecurityEnabledOnAPartitionAfterTheBuild(t *te
 	assert.ErrorContains(t, err, "partition "+f.schema+".events_high_a has row-level security")
 }
 
-// A grant on one source partition after the build is not on its shadow
-// partition, so the gate refuses the tree rather than swap in a partition
-// that lost it.
-func TestGateCutoverTreeRefusesAPartitionGrantedAfterTheBuild(t *testing.T) {
+// A grant on a column of one source partition after the build is not on
+// its shadow partition, and the build carries no column grants, so the gate
+// refuses the tree rather than swap in a partition that lost it. A table
+// grant made after the build is cutover-fidelity-drift instead.
+func TestGateCutoverTreeRefusesAPartitionColumnGrantedAfterTheBuild(t *testing.T) {
 	f, role := newShadowFixtureWithRole(t)
 	s := f.stageEventsTree(t)
-	f.exec(t, `GRANT SELECT ON %s.events_low TO `+role)
+	f.exec(t, `GRANT SELECT (id) ON %s.events_low TO `+role)
 
 	_, err := f.gateTree(t, s, s.leaves)
 	assert.Equal(t, schemachange.CauseShadowPartitionLocal, schemachange.RefusalCauseOf(err))

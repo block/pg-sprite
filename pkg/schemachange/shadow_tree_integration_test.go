@@ -173,6 +173,42 @@ func TestBuildShadowTreeMirrorsTheSourceTree(t *testing.T) {
 	assert.Equal(t, 5, withColumn, "the shadow root and its four partitions")
 }
 
+// CREATE TABLE ... PARTITION OF gives a shadow partition DEFAULT replica
+// identity, no comment, and the grants the owner's default privileges name,
+// so the build gives each shadow partition, at every depth, its source
+// partition's: orders_low's FULL replica identity, which a decoder reads
+// its old rows by, and orders_mid_eu's comment. The default privileges,
+// set after the source tree was created, would grant a reader SELECT on
+// every shadow partition; the build resets each to its source partition's
+// grants, which give the reader nothing.
+func TestBuildShadowTreeMirrorsEachPartitionsReplicaIdentityCommentAndGrants(t *testing.T) {
+	f := newShadowTreeFixture(t)
+	f.exec(t, ordersTree)
+	f.exec(t, `ALTER TABLE %s.orders_low REPLICA IDENTITY FULL`)
+	f.exec(t, `COMMENT ON TABLE %s.orders_mid_eu IS 'orders shipped to the EU'`)
+	f.exec(t, `ALTER DEFAULT PRIVILEGES IN SCHEMA %s GRANT SELECT ON TABLES TO `+f.reader)
+	tx := f.begin(t)
+
+	tree, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "orders"), f.owner)
+	require.NoError(t, err)
+
+	got := map[string]string{}
+	for _, p := range tree.partitions {
+		var identity, comment string
+		var readable bool
+		require.NoError(t, tx.QueryRow(t.Context(), `
+			SELECT relreplident::text, COALESCE(obj_description(oid, 'pg_class'), ''), has_table_privilege($2, oid, 'SELECT')
+			  FROM pg_class WHERE oid = $1`, p.shadowOID, f.reader).Scan(&identity, &comment, &readable))
+		got[p.source] = fmt.Sprintf("identity %s, comment %q, reader may select: %t", identity, comment, readable)
+	}
+	assert.Equal(t, map[string]string{
+		"orders_low":    `identity f, comment "", reader may select: false`,
+		"orders_mid":    `identity d, comment "", reader may select: false`,
+		"orders_mid_eu": `identity d, comment "orders shipped to the EU", reader may select: false`,
+		"orders_rest":   `identity d, comment "", reader may select: false`,
+	}, got)
+}
+
 // A partition carrying something of its own that its shadow partition would
 // not get from the shadow parent is refused before anything is created,
 // naming every partition and what it carries, so the swap never puts a
@@ -220,17 +256,13 @@ func TestBuildShadowTreeRefusesTableMetadataOfAPartition(t *testing.T) {
 	for _, c := range []struct {
 		name, ddl, carries string
 	}{{
-		name:    "comment",
-		ddl:     `COMMENT ON TABLE %s.orders_low IS 'cold orders'`,
-		carries: "a comment on it or a column",
-	}, {
 		name:    "column comment",
 		ddl:     `COMMENT ON COLUMN %s.orders_low.note IS 'free text'`,
-		carries: "a comment on it or a column",
+		carries: "a comment on a column",
 	}, {
-		name:    "replica identity full",
-		ddl:     `ALTER TABLE %s.orders_low REPLICA IDENTITY FULL`,
-		carries: "a replica identity other than DEFAULT",
+		name:    "replica identity nothing",
+		ddl:     `ALTER TABLE %s.orders_low REPLICA IDENTITY NOTHING`,
+		carries: "a replica identity other than DEFAULT or FULL",
 	}, {
 		name:    "TOAST storage parameters",
 		ddl:     `ALTER TABLE %s.orders_low SET (toast.autovacuum_enabled = false)`,
@@ -281,12 +313,13 @@ func TestBuildShadowTreeRefusesAPartitionOwnedByAnotherRole(t *testing.T) {
 	requirePartitionLocal(t, err, "partition "+f.schema+".orders_low has an owner other than the root's; "+shadowTreeRemedy)
 }
 
-// A grant on a partition, or on one of its columns, that its shadow
-// partition does not get is refused once the tree is built and its grants
-// compared, and so is a privilege revoked from the owner on a partition,
-// which its shadow partition would give back; the refusal leaves the
-// shadows only in the transaction, which the caller rolls back.
-func TestBuildShadowTreeRefusesGrantsOnAPartition(t *testing.T) {
+// The build gives each shadow partition its source partition's table
+// grants, so orders_mid_eu's grant and orders_rest's privilege revoked from
+// the owner are carried; a grant on one of a partition's columns is not,
+// and is refused once the tree is built and its grants compared. The
+// refusal leaves the shadows only in the transaction, which the caller
+// rolls back.
+func TestBuildShadowTreeRefusesColumnGrantsOnAPartition(t *testing.T) {
 	f := newShadowTreeFixture(t)
 	f.exec(t, ordersTree)
 	f.exec(t, `GRANT SELECT ON %s.orders_mid_eu TO `+f.reader)
@@ -296,9 +329,7 @@ func TestBuildShadowTreeRefusesGrantsOnAPartition(t *testing.T) {
 
 	_, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "orders"), f.owner)
 	s := f.schema
-	requirePartitionLocal(t, err, "partition "+s+".orders_low has grants that differ from its shadow partition's; "+
-		"partition "+s+".orders_mid_eu has grants that differ from its shadow partition's; "+
-		"partition "+s+".orders_rest has grants that differ from its shadow partition's; "+shadowTreeRemedy)
+	requirePartitionLocal(t, err, "partition "+s+".orders_low has grants that differ from its shadow partition's; "+shadowTreeRemedy)
 }
 
 // A grant revoked again leaves a partition's recorded grants non-empty but
@@ -333,24 +364,6 @@ func TestBuildShadowTreeBuildsATreeInASchemaWithDefaultPrivileges(t *testing.T) 
 		WHERE c.oid = ANY ($1) AND has_table_privilege($2, c.oid, 'SELECT')`,
 		shadowOIDs(tree), f.reader).Scan(&granted))
 	assert.Equal(t, 4, granted, "every shadow partition grants SELECT to the reader")
-}
-
-// Default privileges set after the tree was created grant each new shadow
-// partition what no source partition grants. The build compares every
-// pair's effective grants and refuses the tree, so no shadow partition is
-// left readable by a role its source partition does not admit.
-func TestBuildShadowTreeRefusesDefaultPrivilegesTheSourcePartitionsLack(t *testing.T) {
-	f := newShadowTreeFixture(t)
-	f.exec(t, ordersTree)
-	f.exec(t, `ALTER DEFAULT PRIVILEGES IN SCHEMA %s GRANT SELECT ON TABLES TO `+f.reader)
-	tx := f.begin(t)
-
-	_, err := buildShadowTree(t.Context(), tx, anySizeTree(f.schema, "orders"), f.owner)
-	s := f.schema
-	requirePartitionLocal(t, err, "partition "+s+".orders_low has grants that differ from its shadow partition's; "+
-		"partition "+s+".orders_mid has grants that differ from its shadow partition's; "+
-		"partition "+s+".orders_mid_eu has grants that differ from its shadow partition's; "+
-		"partition "+s+".orders_rest has grants that differ from its shadow partition's; "+shadowTreeRemedy)
 }
 
 // testTree names a tree root for a build and judges its leaf count with

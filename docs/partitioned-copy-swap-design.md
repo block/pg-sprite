@@ -116,8 +116,8 @@ Under `SET LOCAL ROLE <owner>`, in one transaction:
 A partition that carries anything of its own that step 2 does not give it is refused
 (`shadow-partition-local`), naming the partition and what it carries: an index attached to no
 parent index, a `CHECK` constraint, a column default or `NOT NULL` its parent lacks, storage
-parameters, another tablespace than its parent's, explicit grants, or row-level security and
-policies. Mirroring leaf-local objects is a later extension.
+parameters, another tablespace than its parent's, a grant on one of its columns, or row-level
+security and policies. Mirroring leaf-local objects is a later extension.
 
 Each leaf also gets what D2 replicates by hand for a plain table and what `PARTITION OF` does not
 give it: the source leaf's replica identity (`FULL` as well as `DEFAULT`), its comment, and its

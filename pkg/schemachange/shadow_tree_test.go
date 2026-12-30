@@ -46,11 +46,11 @@ func TestPartitionLocalDetailCountsThePartitionsPastTheFirstFive(t *testing.T) {
 func TestPartitionLocalDetailNamesExactlyFivePartitionsWithoutACount(t *testing.T) {
 	locals := make([]partitionLocal, 5)
 	for i := range locals {
-		locals[i] = partitionLocal{partition: fmt.Sprintf("p%d", i), carries: []string{"a comment on it or a column"}}
+		locals[i] = partitionLocal{partition: fmt.Sprintf("p%d", i), carries: []string{"a comment on a column"}}
 	}
 
 	detail := partitionLocalDetail("app", locals)
 
 	assert.NotContains(t, detail, "more partitions")
-	assert.Contains(t, detail, "partition app.p4 has a comment on it or a column; a shadow partition")
+	assert.Contains(t, detail, "partition app.p4 has a comment on a column; a shadow partition")
 }

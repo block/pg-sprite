@@ -83,8 +83,10 @@ type treeRoot interface {
 // CauseShadowPartitionLocal, before anything is created. Every relation it
 // creates must be owned by owner, the role the caller has set; it then
 // reads the shadow tree back, proves it pairs with the source tree
-// partition for partition, and refuses, CauseShadowPartitionLocal, a
-// partition whose grants differ from its shadow partition's. The tree
+// partition for partition, gives each shadow partition its source
+// partition's replica identity, comment, and grants (partitionFidelity),
+// and refuses, CauseShadowPartitionLocal, a partition whose grants still
+// differ from its shadow partition's. The tree
 // judges the count of leaves in the list it read before anything is
 // created, so the list mirrored is the list the ceiling admitted. A refusal
 // after the creates leaves them in the caller's transaction, which rolls
@@ -149,7 +151,25 @@ func buildShadowTree(ctx context.Context, tx pgx.Tx, tree treeRoot, owner string
 			return shadowTree{}, fmt.Errorf("create shadow partition %s.%s for %s.%s: %w", schema, ShadowName(schema, p.name), schema, p.name, err)
 		}
 	}
-	return proveShadowTree(ctx, tx, schema, root, rootOID, owner, source)
+	shadow, err := proveShadowTree(ctx, tx, schema, root, rootOID, owner, source)
+	if err != nil {
+		return shadowTree{}, err
+	}
+	return carryPartitionFidelity(ctx, tx, shadow)
+}
+
+// carryPartitionFidelity gives each shadow partition of the tree the
+// build just proved its source partition's fidelity, then refuses a
+// partition whose grants still differ from its shadow partition's, and
+// returns the tree.
+func carryPartitionFidelity(ctx context.Context, tx pgx.Tx, shadow shadowTree) (shadowTree, error) {
+	if err := mirrorPartitionFidelity(ctx, tx, shadow); err != nil {
+		return shadowTree{}, err
+	}
+	if err := requirePartitionGrants(ctx, tx, shadow); err != nil {
+		return shadowTree{}, err
+	}
+	return shadow, nil
 }
 
 // countLeaves counts the partitions that hold rows: every one that is not
@@ -316,12 +336,14 @@ const partitionLocalQuery = `
 			SELECT 'an owner other than the root''s'
 			 WHERE parts.relowner OPERATOR(pg_catalog.<>) (SELECT r.relowner FROM pg_catalog.pg_class r WHERE r.oid OPERATOR(pg_catalog.=) $1::pg_catalog.oid)
 			UNION ALL
-			SELECT 'a comment on it or a column'
+			SELECT 'a comment on a column'
 			 WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_description d
 			                WHERE d.objoid OPERATOR(pg_catalog.=) parts.oid
-			                  AND d.classoid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass)
+			                  AND d.classoid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+			                  AND d.objsubid OPERATOR(pg_catalog.>) 0)
 			UNION ALL
-			SELECT 'a replica identity other than DEFAULT' WHERE parts.relreplident OPERATOR(pg_catalog.<>) 'd'
+			SELECT 'a replica identity other than DEFAULT or FULL'
+			 WHERE parts.relreplident OPERATOR(pg_catalog.<>) 'd' AND parts.relreplident OPERATOR(pg_catalog.<>) 'f'
 			UNION ALL
 			SELECT pg_catalog.concat('statistics target on column ', a.attname)
 			  FROM pg_catalog.pg_attribute a
@@ -396,8 +418,7 @@ func partitionLocalDetail(schema string, locals []partitionLocal) string {
 // proveShadowTree reads the shadow tree back and returns its proof once it
 // pairs with the source tree: the same number of partitions, and for each
 // source partition a shadow partition under its parent's shadow with the
-// same bound and partition key, every relation owned by owner, and every
-// shadow partition granting what its source partition grants.
+// same bound and partition key, and every relation owned by owner.
 func proveShadowTree(ctx context.Context, tx pgx.Tx, schema, root string, rootOID uint32, owner string, source []treePartition) (shadowTree, error) {
 	shadowRoot := ShadowName(schema, root)
 	shadowRootOID, err := resolveRelation(ctx, tx, schema, shadowRoot)
@@ -413,9 +434,6 @@ func proveShadowTree(ctx context.Context, tx pgx.Tx, schema, root string, rootOI
 		return shadowTree{}, fmt.Errorf("%w: the shadow tree of %s.%s does not pair with the source: %s", ErrInvariantViolation, schema, root, strings.Join(unpaired, "; "))
 	}
 	if err := requireTreeOwner(ctx, tx, schema, shadowRootOID, owner); err != nil {
-		return shadowTree{}, err
-	}
-	if err := requirePartitionGrants(ctx, tx, tree); err != nil {
 		return shadowTree{}, err
 	}
 	return tree, nil
@@ -480,10 +498,9 @@ func pairMismatch(schema string, p, s treePartition) string {
 // source partition of which grants something on itself or one of its
 // columns that its shadow partition does not, or the other way round. It
 // compares the effective grants after the build, grantee, privilege, and
-// grant option alike and grantor aside, rather than refusing any partition
-// with explicit grants: a schema's default privileges give a source
-// partition and its shadow partition the same grants at CREATE, and such a
-// tree builds.
+// grant option alike and grantor aside. The build has given each shadow
+// partition its source partition's table grants by then, so what it
+// refuses is a grant on a column, which the build does not carry.
 func requirePartitionGrants(ctx context.Context, tx pgx.Tx, tree shadowTree) error {
 	sources := make([]uint32, len(tree.partitions))
 	shadows := make([]uint32, len(tree.partitions))
