@@ -167,8 +167,19 @@ func TestOnlineAttachFailureVerdictCarriesItsPartitionedIndexStepsLeftovers(t *t
 		}}, v.PartitionedIndexLockLost)
 		assert.Nil(t, v.PartitionedIndexCancel)
 		assert.Contains(t, v.Detail, "the table lock of app.pt150 was lost")
-		assert.Contains(t, v.Detail, "dropped nothing")
+		assert.Contains(t, v.Detail, "dropped no index", "the DEFAULT partition's proof CHECK may still be dropped after the loss")
 		assert.Contains(t, v.Detail, `run DROP INDEX CONCURRENTLY "app"."pt150_b_region_uq_p16500_p16503"`)
+		assert.Contains(t, v.Detail, "or remove the indexes named")
+	})
+	// A lock lost with no index of the build left names none, so the detail
+	// does not ask to remove the indexes named.
+	t.Run("a lost lock that left no index", func(t *testing.T) {
+		lockLost := fmt.Errorf("%w (LK-1): %w: keepalive failed", executor.ErrInvariantViolation, dbconn.ErrTableLockLost)
+		v := onlineAttachFailureVerdict(st, pt150SaStopped, &executor.PartitionedIndexLockLostError{Err: lockLost})
+		assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
+		assert.Nil(t, v.PartitionedIndexLockLost)
+		assert.Contains(t, v.Detail, "then run the same statement again to resume")
+		assert.NotContains(t, v.Detail, "remove the indexes named")
 	})
 }
 

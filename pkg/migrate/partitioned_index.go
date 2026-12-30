@@ -384,8 +384,19 @@ func partitionedIndexLockLostField(lost *executor.PartitionedIndexLockLostError)
 func partitionedIndexLockLostDetail(table string, lost *executor.PartitionedIndexLockLostError) string {
 	parts := []string{fmt.Sprintf("the table lock of %s was lost while the partitioned index build ran, so the build stopped and dropped nothing", table)}
 	parts = append(parts, partitionedIndexLockLostParts(lost)...)
-	parts = append(parts, fmt.Sprintf("inspect the indexes of %s and its partitions and find what took the lock session, then run the same statement again to resume, or remove the indexes named", table))
+	parts = append(parts, partitionedIndexLockLostNextStep(table, lost))
 	return strings.Join(parts, "; ")
+}
+
+// partitionedIndexLockLostNextStep is the closing clause of a lost lock's
+// detail: find what took the lock session, then resume, or remove the
+// indexes the detail names when it names any.
+func partitionedIndexLockLostNextStep(table string, lost *executor.PartitionedIndexLockLostError) string {
+	step := fmt.Sprintf("inspect the indexes of %s and its partitions and find what took the lock session, then run the same statement again to resume", table)
+	if len(lost.Leftovers) == 0 {
+		return step
+	}
+	return step + ", or remove the indexes named"
 }
 
 // partitionedIndexLockLostParts are the clauses of a lost lock's detail that

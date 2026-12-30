@@ -359,11 +359,11 @@ func onlineAttachCancelDetail(table string, cancelled *executor.PartitionedIndex
 
 // onlineAttachLockLostDetail says what an online attach whose table lock on
 // parent was lost, while it built the parent's index on table, left: it
-// dropped nothing, and each index is named with the statement that removes
+// dropped no index, and each index is named with the statement that removes
 // it, from the same error as the verdict's field.
 func onlineAttachLockLostDetail(parent, table string, lost *executor.PartitionedIndexLockLostError) string {
-	parts := []string{fmt.Sprintf("the table lock of %s was lost while the online attach built the parent's index on %s, so the attach stopped and dropped nothing", parent, table)}
+	parts := []string{fmt.Sprintf("the table lock of %s was lost while the online attach built the parent's index on %s, so the attach stopped and dropped no index", parent, table)}
 	parts = append(parts, partitionedIndexLockLostParts(lost)...)
-	parts = append(parts, fmt.Sprintf("inspect the indexes of %s and its partitions and find what took the lock session, then run the same statement again to resume, or remove the indexes named", table))
+	parts = append(parts, partitionedIndexLockLostNextStep(table, lost))
 	return strings.Join(parts, "; ")
 }

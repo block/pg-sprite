@@ -316,7 +316,7 @@ func attachPartitionWith(ctx context.Context, cfg dbconn.Config, pool *pgxpool.P
 	if !ran {
 		return rep, err
 	}
-	// INV: LK-1 — a lost lock dropped nothing; the error names what the
+	// INV: LK-1 — a lost lock dropped no index; the error names what the
 	// index step's partitioned build created and left, still coded
 	// invariant-violation.
 	err = withAttachIndexLockLostLeftovers(ctx, err, stepErr)
