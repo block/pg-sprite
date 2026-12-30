@@ -27,7 +27,7 @@ Commands that read or change a database take a connection URL or a
 `key=value` DSN, from `--url` or `PGSPRITE_URL`:
 
 ```sh
-export PGSPRITE_URL='postgres://pgsprite:pgsprite@localhost:5432/pgsprite?sslmode=disable'
+export PGSPRITE_URL='postgres://pgsprite:…@localhost:5432/pgsprite?sslmode=disable'
 ```
 
 Every session pg-sprite opens runs under a bounded `lock_timeout` (3s) and,
@@ -45,7 +45,10 @@ own, which `--statement-timeout` does not extend: a concurrent index build
 (`--validate-timeout`, 30m). For TLS, pass a CA bundle with `--ca-cert` (or
 `PGSPRITE_CA_CERT`): every host in the URL is then verified against it, with no plaintext fallback.
 RDS and Aurora endpoints are verified against an embedded CA bundle without
-any flag.
+any flag. For any other host, `sslmode=verify-ca` with no root certificate
+verifies the server against the system roots and checks its host name too, as
+`verify-full` does. To skip the host name check, name the server's root
+certificate with `sslrootcert`.
 
 To refuse any connection that does not negotiate a post-quantum key exchange,
 pass `--require-pq-tls` (or `PGSPRITE_REQUIRE_PQ_TLS=true`). Every session
@@ -499,7 +502,7 @@ What three common ones do, from their documentation and source:
 | Driver | When it prepares | What happens after the change |
 |---|---|---|
 | pgJDBC ([docs](https://jdbc.postgresql.org/documentation/server-prepare/#re-execution-of-failed-statements), [source](https://github.com/pgjdbc/pgjdbc/blob/e1119fd5455ee0c59686f9a88afcfdbb43990fb8/pgjdbc/src/main/java/org/postgresql/jdbc/PgStatement.java#L453)) | From a statement's fifth run on a connection (`prepareThreshold`, default 5) | Outside a transaction it prepares the statement again and reruns it. Inside one, the error has aborted the transaction: with the default `autosave=never` the application gets the error; with `autosave=conservative` the driver sets a savepoint before each statement, rolls back to it, and reruns the statement. `flushCacheOnDdl` does not help, since it reacts only to DDL on the same connection. |
-| pgx v5 ([source](https://github.com/jackc/pgx/blob/v5.13.0/rows.go#L195-L203)) | On first use, in the default `QueryExecModeCacheStatement` | The first run on each connection returns the error to the caller, and pgx drops the cached statement, so the next run prepares it again. It does not retry the failed query. |
+| pgx v5 ([source](https://github.com/jackc/pgx/blob/v5.14.1/rows.go#L198-L206)) | On first use, in the default `QueryExecModeCacheStatement` | The first run on each connection returns the error to the caller, and pgx drops the cached statement, so the next run prepares it again. It does not retry the failed query. |
 | Rails Active Record, PostgreSQL adapter ([source](https://github.com/rails/rails/blob/e161052799860af757e4b9f604bc992269187d15/activerecord/lib/active_record/connection_adapters/postgresql/database_statements.rb#L192-L205)) | On first use (`prepared_statements`, on by default) | Outside a transaction it drops the cached statement and retries. Inside one it raises `ActiveRecord::PreparedStatementCacheExpired`, and the application must retry the transaction. |
 
 To avoid the error for an added column, list the columns a statement needs

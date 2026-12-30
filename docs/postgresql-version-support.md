@@ -98,6 +98,11 @@ Why 14 is the right floor:
   real throughput ceiling for CDC catch-up; 14+ is where the worst
   of that is mitigated, which is an independent reason the floor is 14 and not 12/13.
 
+What the floor costs: pgx, the driver pg-sprite connects with, supports only the majors the
+PostgreSQL project still supports. From v5.14 it is tested upstream against PostgreSQL 15 to 19
+and no longer against 14, so support for PostgreSQL 14 rests on pg-sprite's own CI, which runs
+the full suite on every major from 14 to 18.
+
 What this *excludes* and why it's fine:
 
 - **PG ≤ 13.** Below standard support on Aurora; the trigger-based tools (pg-osc, pg_repack)
