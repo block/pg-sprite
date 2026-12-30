@@ -19,6 +19,7 @@ choose, what each needs, and how to stop, resume, and start over. The design is 
 - [Slot lag ceiling](#slot-lag-ceiling)
 - [Lock budget](#lock-budget)
 - [Run it](#run-it)
+- [Partitioned tables](#partitioned-tables)
 - [Stop, resume, and start over](#stop-resume-and-start-over)
 
 ## Preview: the route is closed until you open it
@@ -44,7 +45,7 @@ $ pg-sprite migrate --free-disk 1GiB --json \
 ```
 
 The other route flags — `--free-disk`, `--slot-lag-ceiling`, `--cutover-attempts`,
-`--block-writes`, `--keep-old`, `--restart` — open nothing on their own; they govern a run that `--copy-and-swap` has opened.
+`--max-partitions`, `--block-writes`, `--keep-old`, `--restart` — open nothing on their own; they govern a run that `--copy-and-swap` has opened.
 `--dry-run` takes the flag as the run does: without it, the dry run ends in this same refusal
 verdict and exit 2, so a check on the dry run never passes a change its run refuses. With it,
 `migrate --alter --dry-run` takes the other route flags as the run does too and runs the
@@ -540,6 +541,41 @@ preflight checks this before anything is built and refuses `insufficient-privile
 object, its schema, and the exact `GRANT` or `ALTER STATISTICS … OWNER TO` to run, rather than
 letting the swap roll back after the whole copy; see
 [engine-role.md](engine-role.md#extended-statistics-at-the-swap).
+
+## Partitioned tables
+
+A change that rewrites a partitioned table runs on the tree's root, with the same command
+line as for a plain table:
+
+```sh
+pg-sprite migrate --copy-and-swap --free-disk 40GiB \
+  --alter 'ALTER TABLE public.events ALTER COLUMN qty TYPE bigint'
+```
+
+The run builds a shadow tree from the root with the change applied, so every partition, at
+every depth, takes the root's new shape. It copies each leaf partition from its source
+partition in chunks, keeps each leaf's progress in the table's checkpoint row, and verifies
+each leaf pair on its own. One swap then renames the root, every partition, and their indexes
+under one lock on the whole tree. A live run follows writes to every partition through the
+root's slot, and a `--block-writes` run fences the root and every partition. A stopped run
+resumes leaf by leaf, and a live run whose slot was lost reconciles each leaf on its own.
+
+The preflight holds the root to every rule a plain table is, judged across its partitions,
+and sizes `--free-disk` over the whole tree. It also refuses:
+
+- a partition named as the target; the detail names the root to make the change on
+  (`copy-and-swap-partition-target`);
+- a key the copy cannot chunk, such as a composite primary key
+  (`copy-and-swap-pk-unsupported`);
+- a foreign-table partition, a partition in another schema or owned by another role, or a
+  partition whose `DETACH PARTITION ... CONCURRENTLY` did not finish;
+- more leaf partitions than `--max-partitions` (`copy-and-swap-partition-count`; 256 when
+  unset), since the swap holds a lock on every partition at once and each takes a slot in the
+  server's lock table;
+- a member of an inheritance tree (`copy-and-swap-partitioned`).
+
+Every cause is listed in [refusal-classes.md](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause),
+and the design is [partitioned-copy-swap-design.md](partitioned-copy-swap-design.md).
 
 ## Stop, resume, and start over
 

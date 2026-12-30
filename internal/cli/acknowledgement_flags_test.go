@@ -112,9 +112,10 @@ func TestEveryAcknowledgementFlagMapsToARegistryEntry(t *testing.T) {
 		"max-table-size", "index-build-timeout", "validate-timeout",
 		"lock-attempts", "lock-backoff", "lock-backoff-max",
 		// Copy-and-swap policy: opening the route, the disk preflight, the
-		// slot lag a live run stops at, the cutover's lock attempts, and
-		// keeping the retained source, which loses less, not more.
-		"copy-and-swap", "free-disk", "slot-lag-ceiling", "cutover-attempts", "keep-old",
+		// slot lag a live run stops at, the cutover's lock attempts, the
+		// most leaf partitions a run copies, and keeping the retained
+		// source, which loses less, not more.
+		"copy-and-swap", "free-disk", "slot-lag-ceiling", "cutover-attempts", "max-partitions", "keep-old",
 		// The caller-named run lock and its wait: they add an exclusion
 		// the run holds and accept no loss.
 		"run-lock", "run-lock-wait",

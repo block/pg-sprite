@@ -108,6 +108,7 @@ func (c *MigrateCmd) options(logger *slog.Logger) migrate.Options {
 			Connection:          c.Config(),
 			FreeDiskBytes:       int64(c.FreeDisk),
 			SlotLagCeilingBytes: int64(c.SlotLagCeiling),
+			MaxPartitions:       c.MaxPartitions,
 			CutoverLockAttempts: c.CutoverAttempts,
 			LockTimeout:         c.LockTimeout,
 			KeepOld:             c.KeepOld,

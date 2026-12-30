@@ -196,9 +196,10 @@ func TestRunNamesAPrimaryKeyPartitionedIndexARetypeWouldRebuildWithNoDropPath(t 
 }
 
 // With the route opened, the same widening reaches copy-and-swap's
-// preflight, which refuses the partitioned parent before it builds
-// anything: the refusal the narrowed cause above tells the operator not to
-// walk into. Nothing is rebuilt.
+// preflight, which takes the partitioned parent as a tree's root but
+// copies it chunked by one integer key, so it refuses orders' (id, day)
+// key before it builds anything: the refusal the narrowed cause above
+// tells the operator not to walk into. Nothing is rebuilt.
 func TestRunRefusesAParentRetypeThatWouldRebuildEveryPartitionIndexWithCopySwapOpened(t *testing.T) {
 	pool, schema := retypeOrders(t)
 	before := indexFilenode(t, pool, schema, "orders_2026_note_idx")
@@ -208,7 +209,7 @@ func TestRunRefusesAParentRetypeThatWouldRebuildEveryPartitionIndexWithCopySwapO
 	require.NoError(t, err, "a refusal returns no error")
 	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 	assert.Equal(t, verdict.ReasonCopyAndSwapRefused, v.Reason)
-	assert.Equal(t, verdict.Cause(preflight.CopySwapCausePartitioned), v.Cause)
+	assert.Equal(t, verdict.Cause(preflight.CopySwapCausePKUnsupported), v.Cause)
 	assert.Equal(t, before, indexFilenode(t, pool, schema, "orders_2026_note_idx"), "no partition index was rebuilt")
 	assert.Equal(t, "character varying(10)", columnTypeOf(t, pool, schema, "orders_2026", "note"))
 }

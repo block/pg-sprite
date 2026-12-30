@@ -24,8 +24,9 @@ import (
 //   - A desired file that widens a column of a table with an updated_at
 //     trigger is refused at admission for the trigger, then lists the missing
 //     logical decoding as advisory.
-//   - The desired-state dry run reads the copy-and-swap shape of a table in a
-//     partition tree, and its result, advisory cause included, is the run's.
+//   - The desired-state dry run reads the copy-and-swap shape of a partition
+//     tree's root, which the tree check refuses for its composite key, and its
+//     result, advisory cause included, is the run's.
 func TestMigrateDesiredCopySwapShapeRefusalPreviewsTheEnvironment(t *testing.T) {
 	url := testutil.StartPostgresWithSettings(t, "wal_level=replica")
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
@@ -83,22 +84,26 @@ func TestMigrateDesiredCopySwapShapeRefusalPreviewsTheEnvironment(t *testing.T) 
 		schema := testutil.NewSchema(t, pool)
 		_, err := pool.Exec(t.Context(), fmt.Sprintf(`
 			CREATE TABLE %[1]s.events (
-				id   bigint PRIMARY KEY,
-				note text
-			) PARTITION BY RANGE (id);
-			CREATE TABLE %[1]s.events_low PARTITION OF %[1]s.events
-				FOR VALUES FROM (0) TO (1000000)`, schema))
+				id      bigint NOT NULL,
+				created date NOT NULL,
+				note    text,
+				PRIMARY KEY (id, created)
+			) PARTITION BY RANGE (created);
+			CREATE TABLE %[1]s.events_2026 PARTITION OF %[1]s.events
+				FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')`, schema))
 		require.NoError(t, err)
 		desired := `CREATE TABLE events (
- id bigint PRIMARY KEY,
- note varchar(10)
- ) PARTITION BY RANGE (id);`
+ id bigint NOT NULL,
+ created date NOT NULL,
+ note varchar(10),
+ PRIMARY KEY (id, created)
+ ) PARTITION BY RANGE (created);`
 
 		dryWire, dryRun := runDesiredRefused(t, desiredCommand(t, url, schema, desired, "--dry-run", "--copy-and-swap"))
 		_, applied := runDesiredRefused(t, desiredCommand(t, url, schema, desired, "--copy-and-swap", "--free-disk", "1TiB"))
 
 		require.Len(t, dryWire.Causes, 2)
-		assert.Equal(t, "copy-and-swap-partitioned", dryWire.Causes[0].Cause)
+		assert.Equal(t, "copy-and-swap-pk-unsupported", dryWire.Causes[0].Cause)
 		assert.False(t, dryWire.Causes[0].Advisory)
 		assert.Equal(t, "copy-and-swap-logical-decoding-unavailable", dryWire.Causes[1].Cause)
 		assert.True(t, dryWire.Causes[1].Advisory)

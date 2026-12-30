@@ -66,6 +66,7 @@ func TestPreviewRowsAreTheCopySwapRows(t *testing.T) {
 	assert.ElementsMatch(t, []string{
 		"alter-column-type-general-or-with-using",
 		"column-transform-expressions-during-a-copy-and-swap-rewrite",
+		"partitioned-tables-in-copy-and-swap",
 	}, preview, "the preview set changed: taking copy-and-swap out of preview also changes validateMaturity's copy-and-swap rule, its TestValidateRules case, this list, and the copy_and_swap sentence in docs/capabilities-contract.md")
 }
 
