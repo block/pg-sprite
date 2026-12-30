@@ -26,7 +26,17 @@ type stagedTree struct {
 // pair, returning everything the tree gate needs.
 func (f shadowFixture) stageEventsTree(t *testing.T) stagedTree {
 	t.Helper()
+	return f.stageEventsTreeAfter(t, "")
+}
+
+// stageEventsTreeAfter is stageEventsTree with ddl run on the source tree
+// before the build.
+func (f shadowFixture) stageEventsTreeAfter(t *testing.T, ddl string) stagedTree {
+	t.Helper()
 	f.exec(t, eventsTree)
+	if ddl != "" {
+		f.exec(t, ddl)
+	}
 	target := f.proveTree(t, "events", 0)
 	lock := f.lock(t, "events")
 	built := f.buildEventsTree(t, target, lock)
@@ -51,6 +61,24 @@ func (f shadowFixture) stageEventsTree(t *testing.T) stagedTree {
 func (f shadowFixture) gateTree(t *testing.T, s stagedTree, leaves []checksum.VerifiedShadow) (schemachange.CutoverReady, error) {
 	t.Helper()
 	return schemachange.GateCutoverTree(t.Context(), f.pool, s.lock, s.built, leaves, schemachange.Options{})
+}
+
+// A statistics target set on the root without ONLY reaches every
+// partition, and the build sets it on the shadow root the same way, so
+// each shadow partition has what its source partition has and its parent
+// gives it: the build admits the tree and the gate passes it, with the
+// shadow of events_low carrying the target too.
+func TestGateCutoverTreePassesATreeWhosePartitionsShareTheRootsStatisticsTarget(t *testing.T) {
+	f := newShadowFixture(t)
+	s := f.stageEventsTreeAfter(t, `ALTER TABLE %s.events ALTER COLUMN note SET STATISTICS 500`)
+
+	_, err := f.gateTree(t, s, s.leaves)
+	require.NoError(t, err)
+	var target int
+	require.NoError(t, f.pool.QueryRow(t.Context(), `
+		SELECT attstattarget FROM pg_attribute
+		WHERE attrelid = $1 AND attname = 'note'`, f.relationOID(t, schemachange.ShadowName(f.schema, "events_low"))).Scan(&target))
+	assert.Equal(t, 500, target)
 }
 
 // A tree whose every leaf was copied and verified passes the gate, which
@@ -240,18 +268,4 @@ func TestGateCutoverTreeRefusesAPartitionGrantedAfterTheBuild(t *testing.T) {
 	_, err := f.gateTree(t, s, s.leaves)
 	assert.Equal(t, schemachange.CauseShadowPartitionLocal, schemachange.RefusalCauseOf(err))
 	assert.ErrorContains(t, err, "partition "+f.schema+".events_low has grants that differ")
-}
-
-// Cutover swaps a plain table; a tree's CutoverReady is refused before
-// anything runs, and the source root and its shadow root stay as they were.
-func TestCutoverRefusesATreesCutoverReady(t *testing.T) {
-	f := newShadowFixture(t)
-	s := f.stageEventsTree(t)
-	ready, err := f.gateTree(t, s, s.leaves)
-	require.NoError(t, err)
-
-	_, err = schemachange.Cutover(t.Context(), f.pool, s.lock, ready, nil, schemachange.CutoverOptions{})
-	require.ErrorIs(t, err, preflight.ErrCopySwapProofMismatch)
-	assert.Equal(t, s.built.SourceOID(), f.oid(t, "events"))
-	assert.True(t, f.relationExists(t, s.built.ShadowTable()))
 }

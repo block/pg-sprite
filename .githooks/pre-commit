@@ -19,10 +19,10 @@ if [ -z "$staged_go" ]; then
     exit 0
 fi
 
-# Ensure GOROOT matches the Go version in go.mod. External tools (hermit,
+# Ensure GOROOT matches the toolchain line in go.mod. External tools (hermit,
 # asdf) may set GOROOT to a different version, causing "compile: version
 # does not match go tool version" errors in golangci-lint and go build.
-GO_VERSION=$(sed -n 's/^go //p' go.mod | head -1)
+GO_VERSION=$(sed -n 's/^toolchain go//p' go.mod | head -1)
 if [ -n "$GO_VERSION" ]; then
     for candidate in \
         "/opt/homebrew/opt/go/libexec" \

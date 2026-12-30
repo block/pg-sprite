@@ -92,16 +92,19 @@ binary is pure Go, so `go install` works anywhere with no C toolchain:
 go install github.com/block/pg-sprite/cmd/pg-sprite@latest
 ```
 
-`go.mod` names the newest patch release of Go, which `go install` needs. Go 1.21
-or later downloads that release itself the first time, unless `GOTOOLCHAIN=local`
-is set; an older Go stops with `requires go >= ...` and has to be upgraded.
+`go install` needs Go 1.26 or later. Go 1.21 or later downloads Go 1.26 itself the
+first time, unless `GOTOOLCHAIN=local` is set; an older Go stops with
+`requires go >= ...` and has to be upgraded. `go install` compiles with the Go you
+have, so keep that on its newest patch release: an old one builds its standard
+library's known vulnerabilities into the binary. The release archives are built
+with the newer release that `go.mod`'s `toolchain` line names.
 
 ## Quick start
 
 ```sh
 pg-sprite lint changes.sql                              # offline: flag blocking idioms
 
-export PGSPRITE_URL='postgres://user:pass@primary:5432/app'
+export PGSPRITE_URL='postgres://user:…@primary:5432/app'
 pg-sprite migrate --dry-run --alter 'ALTER TABLE app.orders ADD CONSTRAINT qty_positive CHECK (qty > 0)'
 pg-sprite migrate --alter 'ALTER TABLE app.orders ADD CONSTRAINT qty_positive CHECK (qty > 0)'
 

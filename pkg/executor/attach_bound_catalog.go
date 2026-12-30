@@ -37,6 +37,9 @@ func readAttachKey(ctx context.Context, q querier, parentOID uint32) (attachKey,
 		return attachKey{}, fmt.Errorf("read the partition key of table %d: %w", parentOID, err)
 	}
 	strategy, elems, err := statement.PartitionKey(keydef)
+	if errors.Is(err, statement.ErrKeyExpressionRendering) {
+		return attachKey{}, fmt.Errorf("%w: %w", errAttachBoundUnprovable, err)
+	}
 	if err != nil {
 		return attachKey{}, err
 	}
@@ -259,6 +262,9 @@ func attachKeyColumnFrom(row attachKeyColumnRow, elem statement.PartitionKeyElem
 			return attachKeyColumn{}, err
 		}
 		col.compared = compared
+		if col.deparsedExpr, err = deparsedKeyExpr(elem, col.expr); err != nil {
+			return attachKeyColumn{}, err
+		}
 	default:
 		return attachKeyColumn{}, fmt.Errorf("%w: the catalog records attnum %d (%q) and the printed key %+v",
 			ErrInvariantViolation, row.attnum, row.name, elem)

@@ -1,11 +1,8 @@
 package dbconn
 
 import (
-	"context"
 	"errors"
-	"fmt"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -31,35 +28,4 @@ func Retryable(err error) bool {
 		return strings.HasPrefix(pgErr.Code, classConnectionException)
 	}
 	return pgconn.SafeToRetry(err)
-}
-
-// Retry runs fn up to attempts times with linear backoff, retrying only
-// errors Retryable classifies as transient. Non-transient errors return
-// immediately; context cancellation always wins.
-func Retry(ctx context.Context, attempts int, backoff time.Duration, fn func(context.Context) error) error {
-	if attempts < 1 {
-		return fmt.Errorf("retry: attempts must be >= 1, got %d", attempts)
-	}
-	var last error
-	for i := range attempts {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		last = fn(ctx)
-		if last == nil {
-			return nil
-		}
-		if !Retryable(last) {
-			return last
-		}
-		if i == attempts-1 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(backoff * time.Duration(i+1)):
-		}
-	}
-	return fmt.Errorf("retries exhausted after %d attempts: %w", attempts, last)
 }

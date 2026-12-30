@@ -215,6 +215,7 @@ func TestPartitionedIndexFailureVerdictNamesWhatALostLockLeft(t *testing.T) {
 	assert.Contains(t, v.Detail, "dropped nothing")
 	assert.Contains(t, v.Detail, `it left index "billing"."orders_id_uq" on "billing"."orders"; to back out, run DROP INDEX "billing"."orders_id_uq"`)
 	assert.Contains(t, v.Detail, `run DROP INDEX CONCURRENTLY "billing"."orders_id_uq_p16397"`)
+	assert.Contains(t, v.Detail, "or remove the indexes named")
 	assert.Nil(t, v.PartitionedIndexFault)
 	assert.Equal(t, &verdict.PartitionedIndexLockLost{Remaining: []verdict.PartitionedIndexLeftover{
 		{Index: `"billing"."orders_id_uq"`, Table: `"billing"."orders"`, Partitioned: true, Drop: `DROP INDEX "billing"."orders_id_uq"`},
@@ -244,6 +245,7 @@ func TestPartitionedIndexFailureVerdictNamesWhatALostLockLeft(t *testing.T) {
 	t.Run("nothing left", func(t *testing.T) {
 		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexLockLostError{Err: lockLost})
 		assert.Nil(t, v.PartitionedIndexLockLost, "a build that left nothing carries no field")
+		assert.NotContains(t, v.Detail, "remove the indexes named", "the detail names no index to remove")
 	})
 }
 

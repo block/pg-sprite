@@ -2,7 +2,9 @@ package preflight_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -155,6 +157,58 @@ func TestCheckCopySwapTreeRefusesAPartitionAnotherRoleOwns(t *testing.T) {
 	f.exec(t, `ALTER TABLE %s.events_high_b OWNER TO CURRENT_USER`)
 	_, err = f.checkTree(t, "events", unlimitedDisk)
 	assert.NoError(t, err, "the same tree is admitted once the root's owner owns every partition")
+}
+
+// A partition whose DETACH PARTITION ... CONCURRENTLY is pending is refused,
+// with the statement that finishes it printed, quoted: the tree no longer reads its rows, so
+// the shadow tree would leave it out and the swap would leave it under the
+// old tree, which the run could then not drop. The detach is cancelled by
+// its statement timeout while a repeatable-read reader of the tree holds a
+// snapshot it must wait out. The operator runs the printed statement as it
+// is, and the tree without that partition is admitted; that FINALIZE
+// succeeds proves the detach was pending.
+func TestCheckCopySwapTreeRefusesAPartitionWithADetachPending(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.createEventsTree(t)
+	reader, err := f.pool.BeginTx(t.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		// The test rolls the reader back itself once the detach is
+		// cancelled; this one returns the connection if it stopped first.
+		if err := reader.Rollback(context.WithoutCancel(t.Context())); !errors.Is(err, pgx.ErrTxClosed) {
+			assert.NoError(t, err)
+		}
+	})
+	_, err = reader.Exec(t.Context(), `SELECT count(*) FROM `+f.schema+`.events`)
+	require.NoError(t, err)
+	conn, err := f.pool.Acquire(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(conn.Release)
+	_, err = conn.Exec(t.Context(), `SET statement_timeout = '500ms'`)
+	require.NoError(t, err)
+	_, err = conn.Exec(t.Context(), `ALTER TABLE `+f.schema+`.events_high DETACH PARTITION `+f.schema+`.events_high_b CONCURRENTLY`)
+	require.Error(t, err, "the detach waits out the reader's snapshot and is cancelled")
+	_, err = conn.Exec(t.Context(), `RESET statement_timeout`)
+	require.NoError(t, err)
+	conn.Release()
+	require.NoError(t, reader.Rollback(t.Context()))
+
+	_, err = f.checkTree(t, "events", unlimitedDisk)
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr)
+	assert.Equal(t, preflight.CopySwapCausePartitionDetachPending, shapeErr.Cause)
+	finalize := "ALTER TABLE " + f.schema + ".events_high DETACH PARTITION " + f.schema + ".events_high_b FINALIZE"
+	assert.Equal(t, "1 partition has a DETACH PARTITION ... CONCURRENTLY pending; if no detach is still running, "+
+		"run this statement on the database directly, since pg-sprite does not run it: "+finalize,
+		shapeErr.Detail)
+	require.Len(t, shapeErr.Causes, 1)
+
+	_, printed, found := strings.Cut(shapeErr.Detail, "does not run it: ")
+	require.True(t, found, shapeErr.Detail)
+	_, err = f.pool.Exec(t.Context(), printed)
+	require.NoError(t, err, "the statement the detail prints runs as printed")
+	_, err = f.checkTree(t, "events", unlimitedDisk)
+	assert.NoError(t, err, "the tree is admitted once the detach is finished")
 }
 
 // The leaf ceiling counts the leaves that hold rows, at every depth, and not

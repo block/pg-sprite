@@ -11,7 +11,7 @@ import (
 	"strings"
 
 	"github.com/block/pg-sprite/pkg/verdict"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 //go:embed capabilities.yaml

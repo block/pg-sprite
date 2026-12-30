@@ -5,9 +5,10 @@ import "strings"
 // urlDSNSSLMode returns the sslmode a postgres:// or postgresql:// URL leaves
 // in effect, or "" when it selects none or does not parse.
 //
-// The scan follows parseURLSettings and parseURLQueryParams in pgx v5.12.0's
-// pgconn/parse_url.go, which match libpq's URI parser (copied rather than
-// imported: pgx does not export them). Every component is decoded, not just
+// The scan follows parseURLSettings and parseURLQueryParams in pgx v5.14.1's
+// pgconn/parse_url.go, and the ScanQuery and DecodeURI they call in
+// internal/connstring/uri.go, which match libpq's URI parser (copied rather
+// than imported: pgx does not export them). Every component is decoded, not just
 // the query, because one that fails to decode fails the whole URL. The rules
 // that decide which sslmode survives:
 //

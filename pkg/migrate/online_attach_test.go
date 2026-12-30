@@ -1,11 +1,13 @@
 package migrate
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -100,12 +102,122 @@ func TestOnlineAttachFailureVerdictSaysTheLockWasNeverTaken(t *testing.T) {
 	st, err := statement.ParseOne(eventsAttach2026)
 	require.NoError(t, err)
 
-	v := onlineAttachFailureVerdict(st, fmt.Errorf("attach: %w", dbconn.ErrSessionStartHidden))
+	v := onlineAttachFailureVerdict(st, executor.AttachPartitionReport{}, fmt.Errorf("attach: %w", dbconn.ErrSessionStartHidden))
 	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
 	assert.Equal(t, string(executor.CodeTableLockUnconfirmed), v.Code)
 	assert.Equal(t, sessionStartHiddenDetail("online attach"), v.Detail)
 
-	other := onlineAttachFailureVerdict(st, errors.New("connection reset"))
+	other := onlineAttachFailureVerdict(st, executor.AttachPartitionReport{}, errors.New("connection reset"))
 	assert.Equal(t, "the online attach stopped before it attached the table; what earlier steps gave the table stays, "+
 		"so run the same statement again to resume from it", other.Detail)
+}
+
+const pt150SaAttach = `
+	ALTER TABLE app.pt150
+	    ATTACH PARTITION app.pt150_sa
+	    FOR VALUES IN ('sa')`
+
+// pt150SaStopped is what the attach of app.pt150_sa reports once it
+// resolved the table, which is itself partitioned.
+var pt150SaStopped = executor.AttachPartitionReport{ParentSchema: "app", Parent: "pt150", Schema: "app", Table: "pt150_sa"}
+
+// An attach stopped while its index step built the parent's unique index on
+// app.pt150_sa, a partitioned table, carries the partitioned build's own
+// typed account of its ON ONLY indexes, in the same fields the build's
+// verdict uses: partitioned_index_cancel after a stop by the caller or from
+// outside, partitioned_index_lock_lost after a lost lock. The detail names the
+// same indexes, from the same error, and the code is unchanged.
+func TestOnlineAttachFailureVerdictCarriesItsPartitionedIndexStepsLeftovers(t *testing.T) {
+	st, err := statement.ParseOne(pt150SaAttach)
+	require.NoError(t, err)
+	tableIndex := `"app"."pt150_b_region_uq_p16500"`
+
+	t.Run("a caller's cancel", func(t *testing.T) {
+		stopped := fmt.Errorf("build the index of partition app.pt150_sa_low: %w: %w", executor.ErrCancelledByCaller, context.Canceled)
+		v := onlineAttachFailureVerdict(st, pt150SaStopped, &executor.PartitionedIndexCancelError{Err: stopped, Cause: context.Canceled,
+			Removed: []string{tableIndex}})
+		assert.Equal(t, string(executor.CodeCancelledByCaller), v.Code)
+		assert.Equal(t, &verdict.PartitionedIndexCancel{Removed: []string{tableIndex}}, v.PartitionedIndexCancel)
+		assert.Nil(t, v.PartitionedIndexLockLost)
+		assert.Contains(t, v.Detail, `the caller stopped the online attach while it built the parent's index on "app"."pt150_sa"`)
+		assert.Contains(t, v.Detail, "it removed "+tableIndex)
+	})
+	t.Run("a cancel from outside, with the index left", func(t *testing.T) {
+		stopped := fmt.Errorf("build the index of partition app.pt150_sa_low: %w", executor.ErrCancelledExternally)
+		v := onlineAttachFailureVerdict(st, pt150SaStopped, &executor.PartitionedIndexCancelError{Err: stopped,
+			Remaining: []string{tableIndex}, Unwind: errors.New("the cleanup after the stop ran out of its budget")})
+		assert.Equal(t, string(executor.CodeCancelledExternally), v.Code)
+		assert.Equal(t, &verdict.PartitionedIndexCancel{Remaining: []string{tableIndex}}, v.PartitionedIndexCancel)
+		assert.Nil(t, v.PartitionedIndexLockLost)
+		assert.Contains(t, v.Detail, "cancelled from outside pg-sprite")
+		assert.Contains(t, v.Detail, "to back out, run DROP INDEX "+tableIndex)
+	})
+	t.Run("a lost lock", func(t *testing.T) {
+		lockLost := fmt.Errorf("%w (LK-1): %w: keepalive failed", executor.ErrInvariantViolation, dbconn.ErrTableLockLost)
+		v := onlineAttachFailureVerdict(st, pt150SaStopped, &executor.PartitionedIndexLockLostError{Err: lockLost,
+			Leftovers: []executor.PartitionedIndexLeftover{
+				{Schema: "app", Index: "pt150_b_region_uq_p16500", Table: "pt150_sa", OID: 16520, Partitioned: true, Drop: "DROP INDEX " + tableIndex},
+				{Schema: "app", Index: "pt150_b_region_uq_p16500_p16503", Table: "pt150_sa_low", OID: 16521,
+					Drop: `DROP INDEX CONCURRENTLY "app"."pt150_b_region_uq_p16500_p16503"`},
+			}})
+		assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
+		assert.Equal(t, &verdict.PartitionedIndexLockLost{Remaining: []verdict.PartitionedIndexLeftover{
+			{Index: tableIndex, Table: `"app"."pt150_sa"`, Partitioned: true, Drop: "DROP INDEX " + tableIndex},
+			{Index: `"app"."pt150_b_region_uq_p16500_p16503"`, Table: `"app"."pt150_sa_low"`, Drop: `DROP INDEX CONCURRENTLY "app"."pt150_b_region_uq_p16500_p16503"`},
+		}}, v.PartitionedIndexLockLost)
+		assert.Nil(t, v.PartitionedIndexCancel)
+		assert.Contains(t, v.Detail, "the table lock of app.pt150 was lost")
+		assert.Contains(t, v.Detail, "dropped no index", "the DEFAULT partition's proof CHECK may still be dropped after the loss")
+		assert.Contains(t, v.Detail, `run DROP INDEX CONCURRENTLY "app"."pt150_b_region_uq_p16500_p16503"`)
+		assert.Contains(t, v.Detail, "or remove the indexes named")
+	})
+	// A lock lost with no index of the build left names none, so the detail
+	// does not ask to remove the indexes named.
+	t.Run("a lost lock that left no index", func(t *testing.T) {
+		lockLost := fmt.Errorf("%w (LK-1): %w: keepalive failed", executor.ErrInvariantViolation, dbconn.ErrTableLockLost)
+		v := onlineAttachFailureVerdict(st, pt150SaStopped, &executor.PartitionedIndexLockLostError{Err: lockLost})
+		assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
+		assert.Nil(t, v.PartitionedIndexLockLost)
+		assert.Contains(t, v.Detail, "then run the same statement again to resume")
+		assert.NotContains(t, v.Detail, "remove the indexes named")
+	})
+}
+
+// The attach's other stops keep their verdicts and fill neither field: a
+// data fault the index step's unique build unwound, and a plain table's
+// concurrent build cancelled from outside, which leaves only its own invalid
+// index for the rerun.
+func TestOnlineAttachFailureVerdictFillsNoPartitionedIndexFieldForOtherStops(t *testing.T) {
+	st, err := statement.ParseOne(pt150SaAttach)
+	require.NoError(t, err)
+	for name, tc := range map[string]struct {
+		err  error
+		code executor.Code
+	}{
+		"a data fault the build unwound": {
+			err: &executor.PartitionedIndexUnwindError{
+				Fault: fmt.Errorf("build the index of partition app.pt150_sa_high: %w", &executor.InvalidIndexError{
+					Schema: "app", Index: "pt150_b_region_uq_p16500_p16504", Table: "pt150_sa_high",
+					Build:   &pgconn.PgError{Code: "23505", Message: `could not create unique index "pt150_b_region_uq_p16500_p16504"`},
+					Cleanup: executor.ErrBuildLeftInvalidIndex,
+				}),
+				Removed: []string{`"app"."pt150_b_region_uq_p16500"`, `"app"."pt150_b_region_uq_p16500_p16504"`},
+			},
+			code: executor.CodeDataFault,
+		},
+		"a plain table's build cancelled from outside": {
+			err: fmt.Errorf("give app.events_2027 the index of events_id_idx: %w", &executor.InvalidIndexError{
+				Schema: "app", Index: "events_id_idx_p16600", Table: "events_2027",
+				Build: executor.ErrCancelledExternally, Cleanup: executor.ErrBuildLeftInvalidIndex,
+			}),
+			code: executor.CodeInvalidIndexOwnLeftover,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := onlineAttachFailureVerdict(st, pt150SaStopped, tc.err)
+			assert.Equal(t, string(tc.code), v.Code)
+			assert.Nil(t, v.PartitionedIndexCancel)
+			assert.Nil(t, v.PartitionedIndexLockLost)
+		})
+	}
 }

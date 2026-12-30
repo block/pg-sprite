@@ -49,11 +49,12 @@ surfacing:
                                        PostgreSQL
 ```
 
-pg-sprite's `go.mod` names the newest patch release of Go, and moves to the next one
-whenever a standard library advisory reaches pg-sprite's build, its tests included. A `go`
-directive is a minimum, so a host module that requires a pg-sprite version must declare at
-least the same Go release, and `go mod tidy` raises the host's directive to match. Expect
-the host's `go` line to move with a pg-sprite bump that crosses such a release.
+pg-sprite's `go.mod` has two Go versions. The `go` line, `1.26.0`, is the minimum: a host
+module that requires pg-sprite must declare at least that release, and `go mod tidy` raises
+the host's `go` line to match. The `toolchain` line is the release pg-sprite's own CI and
+release binaries are built with. It moves whenever a standard library advisory reaches
+pg-sprite's build, its tests included, and it does not apply to a host module. A host builds
+pg-sprite with its own Go, so the host has to pick up standard library fixes itself.
 
 ## Verb mapping (conceptual)
 
@@ -1330,9 +1331,9 @@ rerunning, see [abandoning a stopped attach](#abandoning-a-stopped-attach).
 | `attach-partition-not-ready` | the new table's work so far; the `DEFAULT` partition's proof dropped | yes | Something removed what an earlier step gave the new table or the `DEFAULT` partition, or the `DEFAULT` partition changed, before the `ATTACH`, which would then have scanned or built; it ran nothing. Rerun the same statement; if it repeats, find what else changes them |
 | `budget-lock-exceeded`, `budget-statement-exceeded`, `cancelled-by-caller`, `commit-outcome-unknown` | the new table's work so far; the `DEFAULT` partition's proof dropped unless the table is attached | yes | Rerun the same statement; it resumes. After `commit-outcome-unknown` the rerun finds the table attached or attaches it. When dropping the `DEFAULT` partition's proof after another stop runs out of budget, the budget code is reported even when that stop was permanent; the rerun finishes the drop and then reports the permanent code |
 | `invalid-index-own-leftover` with `cancelled-externally` inside | the new table's work so far, and the invalid index the stopped build left; the index step runs before the `DEFAULT` partition's proof is added, so there is none to drop | yes | A host stopped one of the index step's concurrent builds on a plain table, or a key's leaf build, with `Tracker.CancelBuild`, or an operator cancelled its backend. Rerun the same statement when the attach is wanted again: the rerun proves the invalid index abandoned, removes it, and builds it again |
-| `cancelled-externally` | the new table's work so far, and the invalid index of the leaf build the stop interrupted; for a parent's unique index, not the table's `ON ONLY` index unless partition indexes are attached under it or the cleanup could not remove it | yes | As in the row above, for a new table that is itself partitioned, whose index step runs the [partitioned index build](#outcomes-of-a-partitioned-index-build) on it. That build's `ON ONLY` unique index on the table would be cloned, valid, onto every partition created under the table, so after the stop the attach drops it when nothing is attached under it, within 10 s, as the build does ([in an online attach](partitioned-index-build-design.md#in-an-online-attach)). `*executor.PartitionedIndexCancelError` names what it removed, kept, or left, each one left with its `DROP INDEX`. Rerun the same statement: it creates the index again, recovers the leaf's invalid index, and attaches. A caller's stop of the same step is `cancelled-by-caller`, with the same cleanup and error |
+| `cancelled-externally` | the new table's work so far, and the invalid index of the leaf build the stop interrupted; for a parent's unique index, not the table's `ON ONLY` index unless partition indexes are attached under it or the cleanup could not remove it | yes | As in the row above, for a new table that is itself partitioned, whose index step runs the [partitioned index build](#outcomes-of-a-partitioned-index-build) on it. That build's `ON ONLY` unique index on the table would be cloned, valid, onto every partition created under the table, so after the stop the attach drops it when nothing is attached under it, within 10 s, as the build does ([in an online attach](partitioned-index-build-design.md#in-an-online-attach)). `*executor.PartitionedIndexCancelError` names what it removed, kept, or left, each one left with its `DROP INDEX`, and `migrate.Run`'s failed verdict carries the same lists in `partitioned_index_cancel`, as for the build. Rerun the same statement: it creates the index again, recovers the leaf's invalid index, and attaches. A caller's stop of the same step is `cancelled-by-caller`, with the same cleanup and error |
 | `partitioned-key-name-taken`, `partitioned-key-conflict`, `partitioned-key-nullable-column` | the new table's work so far; the index step runs before the `DEFAULT` partition's proof is added, so there is none to drop | no, permanent | The parent's `PRIMARY KEY` or `UNIQUE` constraint reaches the new table through the partitioned key build's leaf step, and the new table stands in its way: a relation or constraint holds the name the key needs, the table already has a key constraint that conflicts with the parent's, or a primary key column allows NULL. Its error names the table to attach. An operator resolves it, then the same statement resumes |
-| `invariant-violation`, `table-lock-unconfirmed`, `table-lock-held`, and the index step's own codes | as for the row above | as in [the partitioned index build table](#outcomes-of-a-partitioned-index-build) | Route as there. A lost table lock while the index step builds a partitioned table's index drops nothing and returns the same `*executor.PartitionedIndexLockLostError`, whose `Leftovers` name the table's `ON ONLY` index and the interrupted leaf's index, each with its `DROP` |
+| `invariant-violation`, `table-lock-unconfirmed`, `table-lock-held`, and the index step's own codes | as for the row above | as in [the partitioned index build table](#outcomes-of-a-partitioned-index-build) | Route as there. A lost table lock while the index step builds a partitioned table's index drops nothing and returns the same `*executor.PartitionedIndexLockLostError`, whose `Leftovers` name the table's `ON ONLY` index and the interrupted leaf's index, each with its `DROP`; `migrate.Run`'s failed verdict carries them in `partitioned_index_lock_lost`. A stop of a plain table's index build, a key's leaf build, and a data fault fill neither field |
 | the foreign key step's own codes (`partitioned-foreign-key-conflict`, `partitioned-foreign-key-referenced-table`, `partitioned-foreign-key-name-taken`) and its `data-fault` with SQLSTATE `23503` | as for the row above | as in [the partitioned foreign key build table](#outcomes-of-a-partitioned-foreign-key-build) | Route as there. Here `partitioned-foreign-key-referenced-table` means a parent foreign key references a partitioned table and the table to attach is itself partitioned; a plain table is given such a key. `partitioned-foreign-key-conflict` also covers two foreign keys of the parent that differ only in their `ON DELETE` column list, which the attach does not compare: an operator drops one of the two, or runs the plain blocking `ATTACH PARTITION`. It also covers a `NOT VALID` foreign key on the table that differs from the parent's only in that list, which the attach adopts and validates under its lock from PostgreSQL 18 and pg-sprite's check before the `ATTACH` counts on 15 to 17: an operator recreates it with the parent's list, which the error names, or drops it, then the same statement resumes. The step decides every parent foreign key before it adds the first, so this refusal adds no foreign key; the proof, `NOT NULL`, and index steps before it keep what they built |
 
 Rows that break a proof `CHECK` stop the run with an `*executor.AttachProofViolationError`,
@@ -1391,11 +1392,14 @@ before it adds anything:
 
 - a column of a composite type, or of a domain over one;
 - a column under a nondeterministic collation;
-- a collatable column under hash partitioning.
+- a collatable column under hash partitioning;
+- a key expression that names a `COLLATE` or an operator class and that the parser's deparser
+  cannot print back as it parsed it, such as `RANGE (((ARRAY[word, word])[1]) COLLATE "C")`.
 
 A plain key column or a key expression that names a `COLLATE` or a non-default operator class
-is proven, not refused: a host that pre-screens such keys, routes them to a blocking attach, or
-caches them as not attachable online can drop that branch.
+is proven, not refused, except for the last case above: a host that pre-screens such keys,
+routes them to a blocking attach, or caches them as not attachable online can drop that branch
+and match `attach-partition-bound-unprovable` instead.
 
 #### Abandoning a stopped attach
 

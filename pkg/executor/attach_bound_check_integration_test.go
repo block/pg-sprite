@@ -454,8 +454,7 @@ func TestAttachBoundCheckLetsAttachSkipItsScans(t *testing.T) {
 			requireNoScan(t, notices, "accounts_p1")
 		})
 
-		// Expression keys use the key expression as the deparser renders
-		// the server's printed key.
+		// Expression keys use the key expression as the server prints it.
 		t.Run("list on an expression", func(t *testing.T) {
 			f := newFixture(t)
 			f.exec(t, `
@@ -494,9 +493,9 @@ func TestAttachBoundCheckLetsAttachSkipItsScans(t *testing.T) {
 			check, _, notices := f.proveAndAttach(t, "points_low", "points_default", `ALTER TABLE %[1]s.points
 				ATTACH PARTITION %[1]s.points_low
 				FOR VALUES FROM (0) TO (10)`)
-			assert.Equal(t, `(x + y) IS NOT NULL`+
-				` AND (x + y) OPERATOR("pg_catalog".>=) CAST('0' AS integer)`+
-				` AND (x + y) OPERATOR("pg_catalog".<) CAST('10' AS integer)`, check)
+			assert.Equal(t, `(((x + y))) IS NOT NULL`+
+				` AND (((x + y))) OPERATOR("pg_catalog".>=) CAST('0' AS integer)`+
+				` AND (((x + y))) OPERATOR("pg_catalog".<) CAST('10' AS integer)`, check)
 			requireNoScan(t, notices, "points_low", "points_default")
 		})
 

@@ -330,6 +330,16 @@ func partitionedIndexCancelDetail(table string, cancelled *executor.PartitionedI
 	if cancelled.Cause == nil {
 		parts = []string{"a partition's build was cancelled from outside pg-sprite, which stopped the partitioned index build before it finished"}
 	}
+	parts = append(parts, partitionedIndexCancelParts(table, cancelled)...)
+	parts = append(parts, fmt.Sprintf("the partition indexes of %s built before the stop stay; run the same statement again to resume from them", table))
+	return strings.Join(parts, "; ")
+}
+
+// partitionedIndexCancelParts are the clauses of a stop's detail that name
+// what the cleanup removed, kept, and left of the build's ON ONLY indexes on
+// table, each kept or left one with the DROP INDEX that removes it.
+func partitionedIndexCancelParts(table string, cancelled *executor.PartitionedIndexCancelError) []string {
+	var parts []string
 	if len(cancelled.Removed) > 0 {
 		parts = append(parts, fmt.Sprintf("it removed %s, which no partition index was attached to, so no partition created later inherits it",
 			strings.Join(cancelled.Removed, ", ")))
@@ -343,8 +353,7 @@ func partitionedIndexCancelDetail(table string, cancelled *executor.PartitionedI
 		parts = append(parts, fmt.Sprintf("it left index %s, which a partition created later under %s gets as a valid copy, and the returned error says why; "+
 			"the rerun finishes it, or to back out, run DROP INDEX %s", name, table, name))
 	}
-	parts = append(parts, fmt.Sprintf("the partition indexes of %s built before the stop stay; run the same statement again to resume from them", table))
-	return strings.Join(parts, "; ")
+	return parts
 }
 
 // partitionedIndexLockLostField is the verdict's typed account of the
@@ -374,6 +383,27 @@ func partitionedIndexLockLostField(lost *executor.PartitionedIndexLockLostError)
 // an operator inspects the catalog before rerunning or backing out.
 func partitionedIndexLockLostDetail(table string, lost *executor.PartitionedIndexLockLostError) string {
 	parts := []string{fmt.Sprintf("the table lock of %s was lost while the partitioned index build ran, so the build stopped and dropped nothing", table)}
+	parts = append(parts, partitionedIndexLockLostParts(lost)...)
+	parts = append(parts, partitionedIndexLockLostNextStep(table, lost))
+	return strings.Join(parts, "; ")
+}
+
+// partitionedIndexLockLostNextStep is the closing clause of a lost lock's
+// detail: find what took the lock session, then resume, or remove the
+// indexes the detail names when it names any.
+func partitionedIndexLockLostNextStep(table string, lost *executor.PartitionedIndexLockLostError) string {
+	step := fmt.Sprintf("inspect the indexes of %s and its partitions and find what took the lock session, then run the same statement again to resume", table)
+	if len(lost.Leftovers) == 0 {
+		return step
+	}
+	return step + ", or remove the indexes named"
+}
+
+// partitionedIndexLockLostParts are the clauses of a lost lock's detail that
+// name each index the build left with the statement that removes it, and
+// say when the build could not read them back.
+func partitionedIndexLockLostParts(lost *executor.PartitionedIndexLockLostError) []string {
+	var parts []string
 	for _, l := range lost.Leftovers {
 		parts = append(parts, fmt.Sprintf("it left index %s on %s; to back out, run %s",
 			pgx.Identifier{l.Schema, l.Index}.Sanitize(), pgx.Identifier{l.Schema, l.Table}.Sanitize(), l.Drop))
@@ -381,8 +411,7 @@ func partitionedIndexLockLostDetail(table string, lost *executor.PartitionedInde
 	if lost.ReadBack != nil {
 		parts = append(parts, "the build could not read back what it left, so some of these may already be gone")
 	}
-	parts = append(parts, fmt.Sprintf("inspect the indexes of %s and its partitions and find what took the lock session, then run the same statement again to resume, or remove the indexes named", table))
-	return strings.Join(parts, "; ")
+	return parts
 }
 
 // partitionRows names the rows that broke the index: the partition's, when
