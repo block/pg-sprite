@@ -86,7 +86,7 @@ func onlineAttach(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 			logger.Debug("online attach refused", "reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
 			return v, nil
 		}
-		v := onlineAttachFailureVerdict(st, err)
+		v := onlineAttachFailureVerdict(st, rep, err)
 		logger.Debug("online attach failed", "code", v.Code, "elapsed", elapsed)
 		return v, fmt.Errorf("run schema change on %s: %w", qualified(st), err)
 	}
@@ -298,12 +298,31 @@ func onlineAttachDetail(rep executor.AttachPartitionReport) string {
 // remains: it says how to find out, and that running the same statement
 // again resumes. A table lock the session cannot confirm is the exception:
 // the lock was never taken and nothing was given to the table.
-func onlineAttachFailureVerdict(st statement.Statement, err error) verdict.Verdict {
+//
+// A table to attach that is itself partitioned gets a parent's index from the
+// partitioned index build, and a stop of that build carries its typed account
+// of the ON ONLY indexes it removed and left: the verdict then carries the
+// same fields as the build's own verdict, partitioned_index_cancel after a
+// stop by the caller or from outside and partitioned_index_lock_lost after a
+// lost lock, and the detail names the same indexes from the same error. rep
+// names the table to attach, once the attach resolved it.
+func onlineAttachFailureVerdict(st statement.Statement, rep executor.AttachPartitionReport, err error) verdict.Verdict {
 	v := verdict.Verdict{
 		Outcome:   verdict.OutcomeFailed,
 		Code:      string(executor.OutcomeCode(err)),
 		Statement: st.SQL(),
 		Table:     qualified(st),
+	}
+	table := pgx.Identifier{rep.Schema, rep.Table}.Sanitize()
+	if lost, ok := errors.AsType[*executor.PartitionedIndexLockLostError](err); ok {
+		v.PartitionedIndexLockLost = partitionedIndexLockLostField(lost)
+		v.Detail = onlineAttachLockLostDetail(v.Table, table, lost)
+		return v
+	}
+	if cancelled, ok := partitionedIndexCancel(err); ok {
+		v.PartitionedIndexCancel = partitionedIndexCancelField(cancelled)
+		v.Detail = onlineAttachCancelDetail(table, cancelled)
+		return v
 	}
 	if _, commitUnknown := errors.AsType[*executor.CommitOutcomeUnknownError](err); commitUnknown {
 		v.Detail = fmt.Sprintf("outcome unknown: a COMMIT did not return success, so whether the attach committed cannot be established from the client; "+
@@ -322,4 +341,29 @@ func onlineAttachFailureVerdict(st statement.Statement, err error) verdict.Verdi
 	v.Detail = "the online attach stopped before it attached the table; what earlier steps gave the table stays, " +
 		"so run the same statement again to resume from it"
 	return v
+}
+
+// onlineAttachCancelDetail says what an online attach stopped in the
+// partitioned index build on table, the table to attach, removed and left:
+// the same clauses as the build's own detail, from the same error.
+func onlineAttachCancelDetail(table string, cancelled *executor.PartitionedIndexCancelError) string {
+	parts := []string{fmt.Sprintf("the caller stopped the online attach while it built the parent's index on %s, which is partitioned, before it attached the table", table)}
+	if cancelled.Cause == nil {
+		parts = []string{fmt.Sprintf("a partition's build was cancelled from outside pg-sprite, which stopped the online attach while it built the parent's index on %s, "+
+			"which is partitioned, before it attached the table", table)}
+	}
+	parts = append(parts, partitionedIndexCancelParts(table, cancelled)...)
+	parts = append(parts, fmt.Sprintf("what earlier steps gave %s, and the partition indexes built before the stop, stay; run the same statement again to resume from them", table))
+	return strings.Join(parts, "; ")
+}
+
+// onlineAttachLockLostDetail says what an online attach whose table lock on
+// parent was lost, while it built the parent's index on table, left: it
+// dropped no index, and each index is named with the statement that removes
+// it, from the same error as the verdict's field.
+func onlineAttachLockLostDetail(parent, table string, lost *executor.PartitionedIndexLockLostError) string {
+	parts := []string{fmt.Sprintf("the table lock of %s was lost while the online attach built the parent's index on %s, so the attach stopped and dropped no index", parent, table)}
+	parts = append(parts, partitionedIndexLockLostParts(lost)...)
+	parts = append(parts, partitionedIndexLockLostNextStep(table, lost))
+	return strings.Join(parts, "; ")
 }
