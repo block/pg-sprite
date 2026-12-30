@@ -52,6 +52,25 @@ const (
 // excludes, so measure it right before the call: a target checked at plan
 // time is a forecast, and the apply calls again.
 func CheckCopySwap(ctx context.Context, pool *pgxpool.Pool, rows CheckpointReader, schema, table string, env preflight.CopySwapEnvironment, start CopySwapStart) (preflight.CopySwapTarget, error) {
+	return checkCopySwapWith(ctx, pool, rows, schema, table, env, start, func(role preflight.PrivilegedRole) (preflight.CopySwapShape, error) {
+		return preflight.CheckCopySwapShape(ctx, pool, schema, table, role)
+	})
+}
+
+// CheckCopySwapTree is CheckCopySwap for the root of a declarative
+// partition tree: the same preflight, a stopped run's held space measured
+// across the whole shadow tree, with the shape decided by
+// preflight.CheckCopySwapTreeShape under env.MaxPartitions. The target it
+// returns reports Tree. A table in no tree is preflight.ErrNotPartitionTree.
+func CheckCopySwapTree(ctx context.Context, pool *pgxpool.Pool, rows CheckpointReader, schema, table string, env preflight.CopySwapEnvironment, start CopySwapStart) (preflight.CopySwapTarget, error) {
+	return checkCopySwapWith(ctx, pool, rows, schema, table, env, start, func(role preflight.PrivilegedRole) (preflight.CopySwapShape, error) {
+		return preflight.CheckCopySwapTreeShape(ctx, pool, schema, table, role, env.MaxPartitions)
+	})
+}
+
+// checkCopySwapWith is the preflight both front doors run, with the shape
+// check checkShape makes for the privileged role.
+func checkCopySwapWith(ctx context.Context, pool *pgxpool.Pool, rows CheckpointReader, schema, table string, env preflight.CopySwapEnvironment, start CopySwapStart, checkShape func(preflight.PrivilegedRole) (preflight.CopySwapShape, error)) (preflight.CopySwapTarget, error) {
 	if err := checkCopySwapStart(rows, start); err != nil {
 		return preflight.CopySwapTarget{}, err
 	}
@@ -60,7 +79,7 @@ func CheckCopySwap(ctx context.Context, pool *pgxpool.Pool, rows CheckpointReade
 	if err != nil {
 		return preflight.CopySwapTarget{}, err
 	}
-	shape, err := preflight.CheckCopySwapShape(ctx, pool, schema, table, role)
+	shape, err := checkShape(role)
 	if err != nil {
 		return preflight.CopySwapTarget{}, err
 	}

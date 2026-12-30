@@ -29,25 +29,41 @@ func CheckCopySwapTree(ctx context.Context, pool *pgxpool.Pool, schema, table st
 	if err != nil {
 		return CopySwapTarget{}, err
 	}
-	if role.Tier() != TierCopyAndSwap || role.Owner() == "" {
-		return CopySwapTarget{}, fmt.Errorf("%w: tier %q, owner %q", ErrCopySwapProofMismatch, role.Tier(), role.Owner())
-	}
-	// The shape check of CheckCopySwapShape, decided for a tree root by
-	// copySwapTreeShapeError against the leaf ceiling.
-	facts, err := gatherCopySwapShapeFacts(ctx, pool, schema, table)
+	shape, err := CheckCopySwapTreeShape(ctx, pool, schema, table, role, env.MaxPartitions)
 	if err != nil {
 		return CopySwapTarget{}, err
 	}
-	if err := copySwapTreeShapeError(facts, table, env.MaxPartitions); err != nil {
-		return CopySwapTarget{}, err
-	}
-	// INV: ST-6, RF-1, RF-2, RF-3
-	shape := mintCopySwapShape(facts, table, role, true)
-	shape.maxPartitions = env.MaxPartitions
 	if err := CheckCopySwapStatisticsAccess(ctx, pool, schema, table, role); err != nil {
 		return CopySwapTarget{}, err
 	}
 	return CheckCopySwapEnvironment(ctx, pool, shape, env)
+}
+
+// CheckCopySwapTreeShape is CheckCopySwapShape for the root of a
+// declarative partition tree: the shape check CheckCopySwapTree runs,
+// for a caller that composes the checks itself, as the resume-aware
+// preflight does. It holds the root to every rule a plain table is,
+// judged across its partitions, less the cause that names it a
+// partitioned table, and to no more leaf partitions than maxPartitions,
+// zero for DefaultMaxPartitions. The shape it returns reports Tree, and
+// carries the ceiling to the target CheckCopySwapEnvironment mints, so the
+// build's recheck holds the tree to it. A table in no tree is
+// ErrNotPartitionTree.
+func CheckCopySwapTreeShape(ctx context.Context, pool *pgxpool.Pool, schema, table string, role PrivilegedRole, maxPartitions int) (CopySwapShape, error) {
+	if role.Tier() != TierCopyAndSwap || role.Owner() == "" {
+		return CopySwapShape{}, fmt.Errorf("%w: tier %q, owner %q", ErrCopySwapProofMismatch, role.Tier(), role.Owner())
+	}
+	facts, err := gatherCopySwapShapeFacts(ctx, pool, schema, table)
+	if err != nil {
+		return CopySwapShape{}, err
+	}
+	if err := copySwapTreeShapeError(facts, table, maxPartitions); err != nil {
+		return CopySwapShape{}, err
+	}
+	// INV: ST-6, RF-1, RF-2, RF-3
+	shape := mintCopySwapShape(facts, table, role, true)
+	shape.maxPartitions = maxPartitions
+	return shape, nil
 }
 
 // RecheckCopySwapTreeShape is RecheckCopySwapShape for a proof

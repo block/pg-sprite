@@ -230,15 +230,34 @@ const shadowBytesSQL = `
 	  AND c.relkind OPERATOR(pg_catalog.=) 'r'
 	  AND pg_catalog.current_database() OPERATOR(pg_catalog.=) $3`
 
+// shadowTreeBytesSQL is shadowBytesSQL for a tree's shadow: the summed
+// size of the shadow root and every partition under it, since a
+// partitioned table holds no rows of its own. pg_partition_tree takes
+// ACCESS SHARE on each member, as the plain read does on the shadow.
+const shadowTreeBytesSQL = `
+	SELECT pg_catalog.sum(pg_catalog.pg_total_relation_size(t.relid))::pg_catalog.int8
+	FROM pg_catalog.pg_class c
+	JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+	CROSS JOIN LATERAL pg_catalog.pg_partition_tree(c.oid::pg_catalog.regclass) t
+	WHERE n.nspname OPERATOR(pg_catalog.=) $1
+	  AND c.relname OPERATOR(pg_catalog.=) $2
+	  AND c.relkind OPERATOR(pg_catalog.=) 'p'
+	  AND pg_catalog.current_database() OPERATOR(pg_catalog.=) $3
+	GROUP BY c.oid`
+
 // shadowBytes is the server's size of the shape's shadow, zero when no
-// table wears its name. The size read takes ACCESS SHARE on the shadow, so
+// table wears its name; for a tree, the size of the whole shadow tree. The size read takes ACCESS SHARE on the shadow, so
 // it waits out a transaction that holds a stronger lock on it, and a
 // shadow that transaction dropped reads NULL: it is gone, and counts
 // nothing, as a shadow that was never there does.
 func shadowBytes(ctx context.Context, pool *pgxpool.Pool, shape preflight.CopySwapShape) (int64, error) {
 	shadow := ShadowName(shape.Schema(), shape.Table())
 	var size *int64
-	err := pool.QueryRow(ctx, shadowBytesSQL, shape.Schema(), shadow, shape.Database()).Scan(&size)
+	query := shadowBytesSQL
+	if shape.Tree() {
+		query = shadowTreeBytesSQL
+	}
+	err := pool.QueryRow(ctx, query, shape.Schema(), shadow, shape.Database()).Scan(&size)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil
 	}

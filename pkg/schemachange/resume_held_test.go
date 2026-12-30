@@ -18,6 +18,7 @@ import (
 // cannot change the figure the disk check discounts (CO-9).
 func TestShadowBytesSQLQualifiesEveryName(t *testing.T) {
 	testutil.AssertCatalogQualified(t, shadowBytesSQL)
+	testutil.AssertCatalogQualified(t, shadowTreeBytesSQL)
 }
 
 // A zero shape names no table, so there is no stopped run to measure. It
