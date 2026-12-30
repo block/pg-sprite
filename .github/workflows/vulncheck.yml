@@ -33,9 +33,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          # The script pins the toolchain to the go directive, so the
-          # directive is the standard library the scan judges, here and
-          # locally: a finding in the standard library is fixed by raising it.
+          # The script pins the scan to go.mod's toolchain line, so that line
+          # is the standard library the scan judges, here and locally: a
+          # finding in the standard library is fixed by raising it.
           go-version-file: go.mod
           # setup-go's cache key is shared with every job in ci.yml. The scan
           # compiles no tests, so a cache saved from here would be the thinnest

@@ -49,11 +49,12 @@ surfacing:
                                        PostgreSQL
 ```
 
-pg-sprite's `go.mod` names the newest patch release of Go, and moves to the next one
-whenever a standard library advisory reaches pg-sprite's build, its tests included. A `go`
-directive is a minimum, so a host module that requires a pg-sprite version must declare at
-least the same Go release, and `go mod tidy` raises the host's directive to match. Expect
-the host's `go` line to move with a pg-sprite bump that crosses such a release.
+pg-sprite's `go.mod` has two Go versions. The `go` line, `1.26.0`, is the minimum: a host
+module that requires pg-sprite must declare at least that release, and `go mod tidy` raises
+the host's `go` line to match. The `toolchain` line is the release pg-sprite's own CI and
+release binaries are built with. It moves whenever a standard library advisory reaches
+pg-sprite's build, its tests included, and it does not apply to a host module. A host builds
+pg-sprite with its own Go, so the host has to pick up standard library fixes itself.
 
 ## Verb mapping (conceptual)
 
