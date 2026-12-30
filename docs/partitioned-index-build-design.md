@@ -391,6 +391,10 @@ things differ:
   rerun takes what earlier steps left, creates the table's `ON ONLY` index
   again, recovers the stopped leaf's debris, and attaches.
 
+`migrate.Run`'s failed verdict for the attach carries the same fields as the
+build's: `partitioned_index_cancel` after a stop by the caller or from outside,
+and `partitioned_index_lock_lost` after a lost lock.
+
 The attach's own stop handling, its `DEFAULT` partition proof withdrawal,
 runs first, inside its body. The cleanup then adds at most
 2 × `sessionCleanupTimeout` (10 s) beyond what the attach took to return

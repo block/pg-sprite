@@ -52,7 +52,7 @@ func TestOnlineAttachRefusesAnUnsupportedParentKeyOnlyBeforeAnyStep(t *testing.T
 
 	st, err := statement.ParseOne(attach)
 	require.NoError(t, err)
-	v := onlineAttachFailureVerdict(st, keyErr)
+	v := onlineAttachFailureVerdict(st, executor.AttachPartitionReport{}, keyErr)
 	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
 	assert.Equal(t, string(executor.CodeAttachPartitionIndexUnsupported), v.Code)
 	assert.Contains(t, v.Detail, "what earlier steps gave the table stays")

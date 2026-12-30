@@ -221,7 +221,7 @@ func runOnlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statem
 			logger.Debug("online create of a partition refused", "reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
 			return v, nil
 		}
-		v := onlineAttachFailureVerdict(attach, err)
+		v := onlineAttachFailureVerdict(attach, rep, err)
 		logger.Debug("online create of a partition failed", "code", v.Code, "elapsed", elapsed)
 		return v, fmt.Errorf("run schema change on %s: %w", qualified(attach), err)
 	}
