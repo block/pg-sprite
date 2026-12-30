@@ -231,7 +231,8 @@ Then, under one `ACCESS EXCLUSIVE` lock statement on the source root and the sha
 recurses to its partitions), one transaction:
 
 1. Drains the stream, re-runs the shape check and the tree check (P5), re-verifies the proofs,
-   and compares each leaf's fidelity facts (P2) with its shadow leaf's.
+   compares each leaf's fidelity facts (P2) with its shadow leaf's, and refuses a shadow leaf that
+   now carries something of its own, such as a `CHECK` constraint added to it after the gate.
 2. Renames the source root and its indexes to `_old` names, and the shadow root to the source's
    name, as D8 does for a plain table.
 3. Renames every source partition, sub-partitioned ones included, and its indexes to

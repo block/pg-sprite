@@ -20,9 +20,11 @@ import (
 // all of them together to leaving no more keys for the swap than one pass
 // may. In the same read-only transaction it runs the roots' ST-5
 // checklist, refuses a tree whose partitions or shadow partitions changed
-// since the build (partition-tree-drift), and plans the renames of every partition and its
-// indexes across the swap, refusing a name one of them must take that
-// something else holds. A plain table's proof is
+// since the build (partition-tree-drift) or a shadow partition that now
+// carries something of its own (cutover-schema-drift), and plans the
+// renames of every partition and its indexes across the swap, refusing a
+// name one of them must take that something else holds. A plain table's
+// proof is
 // preflight.ErrNotPartitionTree: GateCutover gates it.
 //
 // The caller holds the per-table lock on the root (LK-1).
@@ -51,8 +53,9 @@ func GateCutoverTree(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.Table
 }
 
 // gateTreeCutoverTx is the tree's checklist: the roots' checklist, then the
-// tree's partitions and shadow partitions as the build paired them and
-// their grants, then the partition renames
+// tree's partitions and shadow partitions as the build paired them, what
+// a shadow partition carries of its own, and their grants, then the
+// partition renames
 // the swap will make, planned from the root index pairing the checklist
 // just read.
 func gateTreeCutoverTx(ctx context.Context, tx pgx.Tx, built BuiltShadow, leaves []checksum.VerifiedShadow) (CutoverReady, error) {
@@ -65,6 +68,9 @@ func gateTreeCutoverTx(ctx context.Context, tx pgx.Tx, built BuiltShadow, leaves
 		return CutoverReady{}, err
 	}
 	if err := checkShadowTreeDrift(ctx, tx, built.tree); err != nil {
+		return CutoverReady{}, err
+	}
+	if err := refuseShadowPartitionLocal(ctx, tx, built.tree); err != nil {
 		return CutoverReady{}, err
 	}
 	// INV: ST-5 — planTreeRenames refuses what a partition carries of its
