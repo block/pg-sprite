@@ -27,6 +27,11 @@ type SwappedTable struct {
 	identities []IdentityColumn
 	carried    CarriedCompare
 	attempts   int
+	// oldPartitions are the OIDs of every partition, at every depth, of a
+	// swapped partition tree's retained source, which DropOldTable drops
+	// with its root. It is nil for a plain table, and for a tree's proof
+	// InspectSwapped re-derived, which DropOldTable then refuses.
+	oldPartitions []uint32
 	// swapPosition is set by the swap transaction itself; zero in a proof
 	// minted from the catalog.
 	swapPosition decode.LSN
@@ -38,17 +43,18 @@ type SwappedTable struct {
 func newSwappedTable(ready CutoverReady, identities []IdentityColumn, carried CarriedCompare, attempts int) SwappedTable {
 	built := ready.built
 	return SwappedTable{
-		schema:     built.Schema(),
-		table:      built.SourceTable(),
-		liveOID:    built.ShadowOID(),
-		oldOID:     built.SourceOID(),
-		owner:      built.Fidelity().Owner,
-		indexes:    ready.indexes,
-		statistics: ready.statistics,
-		sequences:  ready.sequences,
-		identities: identities,
-		carried:    carried,
-		attempts:   attempts,
+		schema:        built.Schema(),
+		table:         built.SourceTable(),
+		liveOID:       built.ShadowOID(),
+		oldOID:        built.SourceOID(),
+		owner:         built.Fidelity().Owner,
+		indexes:       ready.indexes,
+		statistics:    ready.statistics,
+		sequences:     ready.sequences,
+		identities:    identities,
+		carried:       carried,
+		attempts:      attempts,
+		oldPartitions: retainedPartitions(built),
 	}
 }
 
