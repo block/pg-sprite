@@ -325,8 +325,9 @@ const partitionLocalQuery = `
 			UNION ALL
 			SELECT pg_catalog.concat('statistics target on column ', a.attname)
 			  FROM pg_catalog.pg_attribute a
+			  JOIN pg_catalog.pg_attribute pa ON pa.attrelid OPERATOR(pg_catalog.=) parts.parent AND pa.attname OPERATOR(pg_catalog.=) a.attname
 			 WHERE a.attrelid OPERATOR(pg_catalog.=) parts.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped
-			   AND COALESCE(a.attstattarget, -1) OPERATOR(pg_catalog.<>) -1
+			   AND COALESCE(a.attstattarget, -1) OPERATOR(pg_catalog.<>) COALESCE(pa.attstattarget, -1)
 			UNION ALL
 			SELECT pg_catalog.concat('statistics object ', s.stxname)
 			  FROM pg_catalog.pg_statistic_ext s
@@ -340,16 +341,50 @@ const partitionLocalQuery = `
 // after the build, by requirePartitionGrants. The detail names the first
 // partitions and what each carries.
 func refusePartitionLocal(ctx context.Context, tx pgx.Tx, schema string, rootOID uint32) error {
+	locals, err := readPartitionLocals(ctx, tx, schema, rootOID)
+	if err != nil {
+		return err
+	}
+	if len(locals) == 0 {
+		return nil
+	}
+	return refuse(CauseShadowPartitionLocal, nil, "%s", partitionLocalDetail(schema, locals))
+}
+
+// refuseShadowPartitionLocal refuses, CauseSchemaDrift, a shadow tree any
+// of whose shadow partitions now carries something of its own: the build
+// created each under its shadow parent and the gated statement ran on the
+// shadow root, so neither gave one an index, constraint, default, or other
+// object its parent lacks, and one there was added since. The swap would
+// make it live unreviewed, and a CHECK constraint, say, would then reject
+// the application's writes to that partition.
+func refuseShadowPartitionLocal(ctx context.Context, tx pgx.Tx, tree shadowTree) error {
+	locals, err := readPartitionLocals(ctx, tx, tree.schema, tree.shadowRootOID)
+	if err != nil {
+		return err
+	}
+	if len(locals) == 0 {
+		return nil
+	}
+	// INV: ST-5
+	return refuse(CauseSchemaDrift, nil, "the shadow tree of %s.%s changed since the build: %s; run the schema change again with --restart, which builds a new shadow tree",
+		tree.schema, tree.root, partitionLocalClauses(tree.schema, locals))
+}
+
+// readPartitionLocals reads what each partition under the root rootOID
+// carries of its own, one entry per partition, in partitionLocalQuery's
+// order.
+func readPartitionLocals(ctx context.Context, tx pgx.Tx, schema string, rootOID uint32) ([]partitionLocal, error) {
 	rows, err := tx.Query(ctx, partitionLocalQuery, rootOID)
 	if err != nil {
-		return fmt.Errorf("read what the partitions of %s carry of their own: %w", schema, err)
+		return nil, fmt.Errorf("read what the partitions of %s carry of their own: %w", schema, err)
 	}
 	defer rows.Close()
 	var locals []partitionLocal
 	for rows.Next() {
 		var partition, what string
 		if err := rows.Scan(&partition, &what); err != nil {
-			return fmt.Errorf("read what the partitions of %s carry of their own: %w", schema, err)
+			return nil, fmt.Errorf("read what the partitions of %s carry of their own: %w", schema, err)
 		}
 		if n := len(locals); n > 0 && locals[n-1].partition == partition {
 			locals[n-1].carries = append(locals[n-1].carries, what)
@@ -358,12 +393,9 @@ func refusePartitionLocal(ctx context.Context, tx pgx.Tx, schema string, rootOID
 		locals = append(locals, partitionLocal{partition: partition, carries: []string{what}})
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("read what the partitions of %s carry of their own: %w", schema, err)
+		return nil, fmt.Errorf("read what the partitions of %s carry of their own: %w", schema, err)
 	}
-	if len(locals) == 0 {
-		return nil
-	}
-	return refuse(CauseShadowPartitionLocal, nil, "%s", partitionLocalDetail(schema, locals))
+	return locals, nil
 }
 
 // partitionLocal is one partition and what it carries of its own.
@@ -377,10 +409,9 @@ type partitionLocal struct {
 // host can render.
 const maxNamedPartitions = 5
 
-// partitionLocalDetail is the refusal's detail: the first partitions and
-// what each carries, how many more there are, and what the operator does
-// about it.
-func partitionLocalDetail(schema string, locals []partitionLocal) string {
+// partitionLocalClauses names the first partitions and what each
+// carries, then how many more there are.
+func partitionLocalClauses(schema string, locals []partitionLocal) string {
 	named := locals[:min(len(locals), maxNamedPartitions)]
 	clauses := make([]string, len(named), len(named)+1)
 	for i, l := range named {
@@ -389,7 +420,14 @@ func partitionLocalDetail(schema string, locals []partitionLocal) string {
 	if more := len(locals) - len(named); more > 0 {
 		clauses = append(clauses, fmt.Sprintf("and %d more partitions", more))
 	}
-	return strings.Join(clauses, "; ") + "; a shadow partition has only what its parent gives it, " +
+	return strings.Join(clauses, "; ")
+}
+
+// partitionLocalDetail is the source refusal's detail: the first
+// partitions and what each carries, how many more there are, and what the
+// operator does about it.
+func partitionLocalDetail(schema string, locals []partitionLocal) string {
+	return partitionLocalClauses(schema, locals) + "; a shadow partition has only what its parent gives it, " +
 		"so give the root what the partitions carry, or remove it from them, then run the schema change again"
 }
 

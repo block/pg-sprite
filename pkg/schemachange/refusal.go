@@ -106,9 +106,9 @@ const (
 	// storage parameters on it or its TOAST table, another tablespace than
 	// its parent's, row-level security, an owner other than the root's, a
 	// comment, a replica identity other than DEFAULT, a column statistics
-	// target, an extended statistics object, or grants that differ from its
-	// shadow partition's. The swap would put a partition without it in its
-	// place.
+	// target its parent does not have, an extended statistics object, or
+	// grants that differ from its shadow partition's. The swap would put a
+	// partition without it in its place.
 	CauseShadowPartitionLocal RefusalCause = "shadow-partition-local"
 	// CausePartitionTreeDrift means the partition tree being copied is no
 	// longer the tree its shadow tree was built to mirror (ST-6): a partition
@@ -166,7 +166,8 @@ const (
 	// CauseSchemaDrift means the source's or the shadow's introspected model
 	// no longer matches the fingerprint the build recorded (ST-5): a
 	// column, constraint, index, storage parameter, or column-owned
-	// sequence declaration was added, dropped, or changed since. From
+	// sequence declaration was added, dropped, or changed since, or a tree's
+	// shadow partition now carries something of its own. From
 	// Runner.Run the error also carries a *StandingRunError (errors.As)
 	// naming what the stopped run leaves.
 	CauseSchemaDrift RefusalCause = "cutover-schema-drift"
