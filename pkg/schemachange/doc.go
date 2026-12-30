@@ -35,7 +35,7 @@
 // each change against the copy of the leaf it was written to, the live
 // passes over the leaves share one budget of keys left for the swap, and
 // the drain runs once every leaf is copied. A tree run whose slot was lost
-// is refused rather than reconciled.
+// is reconciled leaf by leaf, each from its own frontier.
 // The one exception to "a shadow is only dropped on abandonment" is a
 // first save whose row does not land: the run drops the shadow it just
 // built, and the slot with it, since a shadow no row records would refuse

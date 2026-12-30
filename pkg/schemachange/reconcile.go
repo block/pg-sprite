@@ -19,16 +19,19 @@ import (
 // Reconciler is reconcile mode (ST-4): the recovery for a run whose
 // replication slot is gone or lost, keeping the shadow and the copier's
 // watermark and replacing only what the slot carried. One Reconciler
-// serves one built shadow; its verifier is built up front, and the options
-// its clear of the shadow runs under are validated then, so a reconcile
-// never starts with options that cannot run a pass.
+// serves one built shadow, a plain table's or a tree's; its verifiers, one
+// per pair it repairs, are built up front, and the options its clear of
+// the shadow runs under are validated then, so a reconcile never starts
+// with options that cannot run a pass.
 type Reconciler struct {
-	cfg      dbconn.Config
-	lock     *dbconn.TableLockSession
-	store    *checkpoint.Store
-	target   preflight.CopySwapTarget
-	shadow   BuiltShadow
-	verifier *checksum.Verifier
+	cfg    dbconn.Config
+	lock   *dbconn.TableLockSession
+	store  *checkpoint.Store
+	target preflight.CopySwapTarget
+	shadow BuiltShadow
+	// pairs are what the clear and the recopy repair: the table and its
+	// shadow, or a tree's leaf pairs in the build's order.
+	pairs []reconcilePair
 	// clearOpts bounds the clear of the shadow above a partial watermark
 	// as the pass's options bound the pass: the same timeouts, the pass's
 	// chunk size as the batch size.
@@ -47,8 +50,14 @@ type Reconciled struct {
 	// implies, the new slot's name, and its consistent point as the last
 	// applied position.
 	Checkpoint checkpoint.Checkpoint
-	// Outcome is the recopy pass's report and the chunks it recopied.
+	// Outcome is the recopy pass's report and the chunks it recopied. A
+	// tree is recopied one leaf pair at a time, so its Outcome is the zero
+	// Outcome and Leaves holds each pass's.
 	Outcome checksum.Outcome
+	// Leaves is, for a tree, each leaf's recopy pass outcome in the
+	// build's order, the zero Outcome for a leaf with nothing landed; nil
+	// for a plain table.
+	Leaves []checksum.Outcome
 }
 
 // NewReconciler prepares reconcile mode for target and its built shadow,
@@ -57,12 +66,6 @@ type Reconciled struct {
 func NewReconciler(cfg dbconn.Config, lock *dbconn.TableLockSession, store *checkpoint.Store, target preflight.CopySwapTarget, shadow BuiltShadow, opts checksum.Options) (*Reconciler, error) {
 	if err := checkProof(target); err != nil {
 		return nil, err
-	}
-	if target.Tree() {
-		// INV: ST-4 — a tree's row keeps its frontiers per leaf, and the
-		// clear and the recopy here read the table-wide watermark alone, so
-		// they would leave every leaf's copy unrepaired.
-		return nil, fmt.Errorf("%w: %s.%s is the root of a partition tree, whose lost slot is not reconciled; restart the run or discard it", preflight.ErrCopySwapProofMismatch, target.Schema(), target.Table())
 	}
 	if !target.DecodesWAL() {
 		// INV: ST-4 — a run without a slot has no slot to lose.
@@ -74,7 +77,7 @@ func NewReconciler(cfg dbconn.Config, lock *dbconn.TableLockSession, store *chec
 	if store == nil {
 		return nil, fmt.Errorf("%w: reconcile requires a checkpoint store", ErrInvariantViolation)
 	}
-	verifier, err := checksum.NewVerifier(target, shadow, lock, opts)
+	pairs, err := newReconcilePairs(target, shadow, lock, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +85,7 @@ func NewReconciler(cfg dbconn.Config, lock *dbconn.TableLockSession, store *chec
 	if err := clearOpts.Validate(); err != nil {
 		return nil, err
 	}
-	return &Reconciler{cfg: cfg, lock: lock, store: store, target: target, shadow: shadow, verifier: verifier, clearOpts: clearOpts}, nil
+	return &Reconciler{cfg: cfg, lock: lock, store: store, target: target, shadow: shadow, pairs: pairs, clearOpts: clearOpts}, nil
 }
 
 // clearOptions bounds the reconcile's clear of the shadow as its pass is
@@ -137,6 +140,13 @@ func clearOptions(opts checksum.Options) copier.Options {
 //     to land, with the new slot's consistent point as the last applied
 //     position.
 //
+// A tree is reconciled leaf pair by leaf pair: its row keeps a frontier
+// per leaf and no table-wide watermark, so step 2 clears each shadow leaf
+// above its own leaf's frontier, step 6 runs one recopy pass per leaf
+// through that frontier, and step 7 reads the phase from every leaf's
+// frontier and leaves no leaf marked verified, since the run verifies
+// every leaf again past the copy.
+//
 // The lost slot is read nowhere: whether the catalog shows it gone, lost,
 // or intact under the name, the row said reconcile and that is what runs.
 // A row in a terminal or cutover phase, or one that does not describe
@@ -176,13 +186,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, pool *pgxpool.Pool, cp check
 }
 
 func (r *Reconciler) reconcile(ctx context.Context, pool *pgxpool.Pool, cp checkpoint.Checkpoint) (Reconciled, error) {
+	frontiers, err := r.frontiers(cp)
+	if err != nil {
+		return Reconciled{}, err
+	}
 	if err := r.confirmShadowRelations(ctx, pool); err != nil {
 		return Reconciled{}, err
 	}
 	// The clear needs only the lock and the shadow, so it runs before any
 	// slot command: a new slot then retains WAL only while the pass runs,
 	// and a clear that fails ends the attempt with no slot made.
-	if err := r.clearAbove(ctx, pool, cp); err != nil {
+	if err := r.clearAbove(ctx, pool, frontiers); err != nil {
 		return Reconciled{}, err
 	}
 	// INV: ST-4 — the durable marker precedes every change to the slot.
@@ -195,17 +209,20 @@ func (r *Reconciler) reconcile(ctx context.Context, pool *pgxpool.Pool, cp check
 	if err != nil {
 		return Reconciled{}, err
 	}
-	outcome, err := r.recopy(ctx, pool, cp)
+	outcomes, err := r.recopy(ctx, pool, frontiers)
 	if err != nil {
 		return Reconciled{}, errors.Join(err, slot.Close(context.WithoutCancel(ctx)))
 	}
 	resumed := marked
 	resumed.Phase = phaseAfterReconcile(cp)
 	resumed.LastAppliedLSN = slot.ConsistentPoint()
+	resumed.PartitionProgress = resumedProgress(cp.PartitionProgress)
 	if err := r.store.Save(ctx, r.lock, resumed); err != nil {
 		return Reconciled{}, errors.Join(err, slot.Close(context.WithoutCancel(ctx)))
 	}
-	return Reconciled{Slot: slot, Checkpoint: resumed, Outcome: outcome}, nil
+	reconciled := Reconciled{Slot: slot, Checkpoint: resumed}
+	reconciled.Outcome, reconciled.Leaves = r.splitOutcomes(outcomes)
+	return reconciled, nil
 }
 
 // claimSlot writes the row that names the slot and replaces whatever slot
@@ -264,35 +281,12 @@ func (r *Reconciler) confirmShadowRelations(ctx context.Context, pool *pgxpool.P
 	return nil
 }
 
-// clearAbove clears the shadow above the row's watermark, or does nothing
-// when nothing has landed: with no watermark there is no pass, so no row
-// above one to collide with, and whatever the earlier run committed is the
-// resumed copier's to clear.
-func (r *Reconciler) clearAbove(ctx context.Context, pool *pgxpool.Pool, cp checkpoint.Checkpoint) error {
-	if !cp.Watermark.Valid() {
-		return nil
-	}
-	// INV: CO-4 — every shadow row the pass does not compare is removed
-	// before the pass, so none can hold a value a recopy puts back.
-	return copier.ClearAbove(ctx, pool, r.target, r.shadow, r.lock, cp.Watermark, r.clearOpts)
-}
-
-// recopy runs the recopy pass through the row's watermark, or nothing
-// when nothing has landed.
-func (r *Reconciler) recopy(ctx context.Context, pool *pgxpool.Pool, cp checkpoint.Checkpoint) (checksum.Outcome, error) {
-	if !cp.Watermark.Valid() {
-		return checksum.Outcome{}, nil
-	}
-	// INV: CO-3 — the policy is stated: reconcile mode recopies.
-	return r.verifier.Check(ctx, pool, cp.Watermark, checksum.DivergenceRecopy)
-}
-
 // phaseAfterReconcile is the phase a reconciled row resumes in, read from
 // the watermark rather than from the phase the row was in when the slot
-// was lost: a complete watermark has every key landed, so the copier is
-// done and the run catches up; anything less leaves keys to copy.
+// was lost: a copy that has landed every key, in every leaf for a tree,
+// is done and the run catches up; anything less leaves keys to copy.
 func phaseAfterReconcile(cp checkpoint.Checkpoint) checkpoint.Phase {
-	if cp.Watermark.Complete() {
+	if copyComplete(cp) {
 		return checkpoint.PhaseCatchingUp
 	}
 	return checkpoint.PhaseCopying

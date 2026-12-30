@@ -161,5 +161,6 @@ func (r *Runner) liveReady(ctx context.Context, pool *pgxpool.Pool, lock *dbconn
 	state.cp = reconciled.Checkpoint
 	state.reconciled = true
 	state.reconciliation = reconciled.Outcome
+	state.leafReconciliations = reconciled.Leaves
 	return r.afterCheckpoint(ctx, state.cp)
 }

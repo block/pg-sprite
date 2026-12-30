@@ -38,9 +38,10 @@ type runState struct {
 	oldTableGone bool
 	// reconciled reports that the run replaced a lost slot in reconcile
 	// mode before its stream reopened; reconciliation is that recopy
-	// pass's outcome.
-	reconciled     bool
-	reconciliation checksum.Outcome
+	// pass's outcome, or for a tree leafReconciliations holds each leaf's.
+	reconciled          bool
+	reconciliation      checksum.Outcome
+	leafReconciliations []checksum.Outcome
 	// copyPaced is how far the stream's lag held this run's copy back;
 	// the zero value when this run copied nothing or was never held.
 	copyPaced copier.Paced

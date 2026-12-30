@@ -207,18 +207,3 @@ func TestRunnerResumesALiveTreeRunStoppedMidCopy(t *testing.T) {
 	assert.Equal(t, "moved", f.note(t, 2990))
 	assert.False(t, result.Reconciled, "an intact slot is resumed, not reconciled")
 }
-
-// A live tree run whose slot was dropped while it was stopped is refused:
-// reconciling a lost slot compares and recopies a plain table's landed
-// chunks, and has no per-leaf form yet. The refusal writes nothing.
-func TestRunnerRefusesToReconcileALiveTreeRunWhoseSlotWasDropped(t *testing.T) {
-	f := newLiveTreeFixture(t)
-	_, err := f.run(t, schemachange.RunOptions{AfterCheckpoint: (&stopWhen{stop: firstLeafCopied}).hook})
-	require.ErrorIs(t, err, errStopHere)
-	stopped := f.inspectRow(t, "events")
-	require.NoError(t, decode.DropSlot(t.Context(), f.cfg, f.pool, stopped.SlotName))
-
-	_, err = f.run(t, schemachange.RunOptions{})
-	require.ErrorIs(t, err, preflight.ErrCopySwapProofMismatch)
-	assert.Equal(t, stopped, f.inspectRow(t, "events"), "the refusal writes nothing")
-}

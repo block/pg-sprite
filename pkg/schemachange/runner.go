@@ -322,9 +322,12 @@ type Result struct {
 	// Reconciled reports whether the run found its slot gone when it
 	// resumed and replaced it in reconcile mode (ST-4) before its stream
 	// reopened; Reconciliation is then the recopy pass's outcome, the zero
-	// Outcome when nothing had landed to recopy.
-	Reconciled     bool
-	Reconciliation checksum.Outcome
+	// Outcome when nothing had landed to recopy. A tree is recopied one
+	// leaf pair at a time: its Reconciliation is the zero Outcome, and
+	// LeafReconciliations holds each leaf's pass in the build's order.
+	Reconciled          bool
+	Reconciliation      checksum.Outcome
+	LeafReconciliations []checksum.Outcome
 	// CopyPaced is how far a live run's copy was held back by the WAL its
 	// stream had yet to confirm: the zero Paced for a quiesced run, for a
 	// run that resumed past the copy, and for a copy the stream kept up
@@ -532,6 +535,7 @@ func (r *Runner) run(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.Table
 	}
 	result.Reconciled = state.reconciled
 	result.Reconciliation = state.reconciliation
+	result.LeafReconciliations = state.leafReconciliations
 	result.CopyPaced = state.copyPaced
 	result.Statistics = state.statistics
 	if target.DecodesWAL() {
