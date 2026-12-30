@@ -279,7 +279,7 @@ func (f chunkerFixture) assertBoundaryUsesPrimaryKeyIndex(t *testing.T, target p
 
 	_, err = tx.Exec(t.Context(), "SET LOCAL enable_seqscan = off")
 	require.NoError(t, err)
-	rows, err := tx.Query(t.Context(), "EXPLAIN (FORMAT TEXT) "+boundarySQL(target), math.MinInt64, 3)
+	rows, err := tx.Query(t.Context(), "EXPLAIN (FORMAT TEXT) "+boundarySQL(target, target.Table()), math.MinInt64, 3)
 	require.NoError(t, err)
 	lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	require.NoError(t, err)
@@ -296,7 +296,7 @@ func TestBoundarySQLFrozen(t *testing.T) {
 	target := f.createSparse(t, "bigint")
 
 	want := fmt.Sprintf(`SELECT "id" FROM "%s"."sparse" WHERE "id" >= $1::bigint ORDER BY "id" OFFSET $2::bigint LIMIT 1`, f.schema)
-	assert.Equal(t, want, boundarySQL(target))
+	assert.Equal(t, want, boundarySQL(target, target.Table()))
 }
 
 func TestChunkerNextReportsQueryFailure(t *testing.T) {

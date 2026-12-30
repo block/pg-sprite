@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/block/pg-sprite/pkg/checksum"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/progress"
 )
 
@@ -25,20 +26,36 @@ import (
 // it found are judged, so the path does not depend on which way the
 // judgement goes. Only a compare that fails leaves it unset, and that
 // error rolls the swap back. A proof that carries no key costs the swap
-// no statement and reports the zero CarriedCompare.
+// no statement and reports the zero CarriedCompare. A tree's keys are
+// compared leaf pair by leaf pair, each on the relations its pass read, and
+// the CarriedCompare totals them.
 func compareCarried(ctx context.Context, tx pgx.Tx, ready CutoverReady, clock progress.Clock) (CarriedCompare, error) {
-	built := ready.built
-	carried := len(ready.verified.Carried())
+	var total CarriedCompare
+	for _, p := range ready.verifiedPairs() {
+		compared, err := p.compareCarried(ctx, tx, ready.built.target, clock)
+		if err != nil {
+			return CarriedCompare{}, err
+		}
+		total.Keys += compared.Keys
+		total.Elapsed += compared.Elapsed
+	}
+	return total, nil
+}
+
+// compareCarried is compareCarried for one verified pair, whose proof the
+// tree or table target admitted.
+func (p verifiedPair) compareCarried(ctx context.Context, tx pgx.Tx, target preflight.CopySwapTarget, clock progress.Clock) (CarriedCompare, error) {
+	carried := len(p.verified.Carried())
 	if carried == 0 {
 		return CarriedCompare{}, nil
 	}
 	started := clock.Now()
-	differing, err := checksum.CompareCarried(ctx, tx, built.target, built, ready.verified)
+	differing, err := checksum.CompareCarried(ctx, tx, target, p.pair, p.verified)
 	if err != nil {
-		return CarriedCompare{}, fmt.Errorf("compare the %d keys the verification pass left for the swap of %s.%s, failed after %s: %w", carried, built.Schema(), built.SourceTable(), clock.Now().Sub(started), err)
+		return CarriedCompare{}, fmt.Errorf("compare the %d keys the verification pass left for the swap of %s.%s, failed after %s: %w", carried, p.pair.Schema(), p.pair.SourceTable(), clock.Now().Sub(started), err)
 	}
 	compared := CarriedCompare{Keys: carried, Elapsed: clock.Now().Sub(started)}
-	if err := setSearchPath(ctx, tx, built.Schema()); err != nil {
+	if err := setSearchPath(ctx, tx, p.pair.Schema()); err != nil {
 		return CarriedCompare{}, err
 	}
 	if len(differing) > 0 {
@@ -46,7 +63,7 @@ func compareCarried(ctx context.Context, tx pgx.Tx, ready CutoverReady, clock pr
 		// same on every occurrence.
 		// INV: CO-1
 		return CarriedCompare{}, refuse(CauseCarriedDiverged, nil, "%d of the %d keys the verification pass left for the swap differ between %s.%s and its shadow %s under the swap lock, after the drain; the first is %d",
-			len(differing), carried, built.Schema(), built.SourceTable(), built.ShadowTable(), differing[0])
+			len(differing), carried, p.pair.Schema(), p.pair.SourceTable(), p.pair.ShadowTable(), differing[0])
 	}
 	return compared, nil
 }

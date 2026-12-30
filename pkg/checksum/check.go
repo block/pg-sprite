@@ -134,8 +134,12 @@ func (v *Verifier) Check(ctx context.Context, pool *pgxpool.Pool, through copier
 	}
 }
 
-// verifyError names the table a pass's refusal is about.
+// verifyError names the table a pass's refusal is about and, for a
+// partition tree, the partition the pass read, since each pass reads one.
 func (v *Verifier) verifyError(err error) error {
+	if v.target.Tree() {
+		return fmt.Errorf("verify %s.%s partition %s: %w", v.target.Schema(), v.target.Table(), v.shadow.SourceTable(), err)
+	}
 	return fmt.Errorf("verify %s.%s: %w", v.target.Schema(), v.target.Table(), err)
 }
 

@@ -209,7 +209,7 @@ func NewCopier(target preflight.CopySwapTarget, shadow Shadow, lock *dbconn.Tabl
 	if err := opts.validate(); err != nil {
 		return nil, err
 	}
-	chunker, err := NewChunker(target, from, opts.Chunker)
+	chunker, err := newChunker(target, shadow.SourceTable(), from, opts.Chunker)
 	if err != nil {
 		return nil, err
 	}

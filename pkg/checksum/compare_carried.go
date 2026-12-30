@@ -34,7 +34,8 @@ import (
 // shadow or that verified was not minted over, a transaction that does not
 // hold ACCESS EXCLUSIVE on both relations — without it the two reads are
 // two snapshots a writer could commit between — relations that are no
-// longer the ones the proofs name (ST-6), and, for a copy that evaluates
+// longer the ones the proofs name or, for a partition tree, no longer a
+// leaf of the tree and a leaf of another (ST-6), and, for a copy that evaluates
 // conversion expressions, a catalog they no longer resolve in as the
 // build saw, checked before the reads and again after them (CO-9). The
 // second check sees a change committed after the first only when tx is
@@ -78,7 +79,7 @@ func CompareCarried(ctx context.Context, tx pgx.Tx, target preflight.CopySwapTar
 	if err != nil {
 		return nil, err
 	}
-	if err := confirmProvenRelations(ctx, tx, shadow); err != nil {
+	if err := confirmProvenPair(ctx, tx, target, shadow); err != nil {
 		return nil, err
 	}
 	if err := confirmProvenResolution(ctx, tx, shadow); err != nil {
@@ -172,6 +173,21 @@ func confirmStilled(ctx context.Context, tx pgx.Tx, shadow copier.Shadow) error 
 		return fmt.Errorf("%w (CO-1): carried keys of %s.%s are compared only under ACCESS EXCLUSIVE on it and on its shadow %s; the transaction holds it on %d of the two", ErrInvariantViolation, shadow.Schema(), shadow.SourceTable(), shadow.ShadowTable(), held)
 	}
 	return nil
+}
+
+// confirmProvenPair refuses to compare unless the source and the shadow
+// are still the relations the proofs name and, for a partition tree's
+// pair, still a leaf of the tree and a leaf of another: a leaf detached
+// since the pass holds rows the swap no longer serves, so a compare of its
+// carried keys would vouch for nothing the rename publishes.
+func confirmProvenPair(ctx context.Context, tx pgx.Tx, target preflight.CopySwapTarget, shadow copier.Shadow) error {
+	if err := confirmProvenRelations(ctx, tx, shadow); err != nil {
+		return err
+	}
+	if !target.Tree() {
+		return nil
+	}
+	return confirmPartitionPair(ctx, tx, target, shadow)
 }
 
 // confirmProvenRelations refuses to compare when the source or the shadow

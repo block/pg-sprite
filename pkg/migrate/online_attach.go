@@ -86,7 +86,7 @@ func onlineAttach(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 			logger.Debug("online attach refused", "reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
 			return v, nil
 		}
-		v := onlineAttachFailureVerdict(st, err)
+		v := onlineAttachFailureVerdict(st, rep, err)
 		logger.Debug("online attach failed", "code", v.Code, "elapsed", elapsed)
 		return v, fmt.Errorf("run schema change on %s: %w", qualified(st), err)
 	}
@@ -111,8 +111,9 @@ func attachScans(rep executor.AttachPartitionReport) *verdict.AttachScans {
 }
 
 // attachTransactionDetail says what the ATTACH's brief transaction read:
-// nothing, or the tables PostgreSQL scanned because it did not take their
-// proof CHECK as implying the bound.
+// nothing, or the tables it may have scanned because PostgreSQL did not
+// confirm it took their proof CHECK as implying the bound. A scan reported
+// not skipped is unconfirmed, not proven (executor.AttachScanNotSkipped).
 func attachTransactionDetail(rep executor.AttachPartitionReport) string {
 	var scanned []string
 	if rep.TableScan == executor.AttachScanNotSkipped {
@@ -124,8 +125,8 @@ func attachTransactionDetail(rep executor.AttachPartitionReport) string {
 	if len(scanned) == 0 {
 		return "in one brief transaction that scanned and built nothing"
 	}
-	return fmt.Sprintf("in one brief transaction that built nothing but scanned %s under ACCESS EXCLUSIVE, "+
-		"because PostgreSQL did not take the proof CHECK as implying the bound", strings.Join(scanned, " and "))
+	return fmt.Sprintf("in one brief transaction that built nothing but may have scanned %s under ACCESS EXCLUSIVE, "+
+		"because PostgreSQL did not confirm it took the proof CHECK as implying the bound", strings.Join(scanned, " and "))
 }
 
 // attachedTablePrivilegeRefusal refuses the online attach when the connected
@@ -255,17 +256,28 @@ func onlineAttachRefusal(err error) (verdict.Refusal, bool) {
 // also refuses a parent index or key the attach cannot give the table, such
 // as an EXCLUDE constraint or a DEFERRABLE key, when the attach refused it
 // before any step gave the table anything: a capability boundary, since the
-// route does not build these yet. The index step refuses the same again for
-// a parent index added since, after earlier steps gave the table their
-// work, and that stop stays a failed verdict.
+// route does not build these yet. So is a column the parent declares NOT
+// NULL that the route cannot set NOT NULL without a scan, a nullable column
+// of a composite type, refused the same way. A column whose not-null
+// constraint is NOT VALID (PostgreSQL 18) is environmental: the statement
+// runs once an operator validates it. The index and constraint steps refuse
+// the same again for a parent index or NOT NULL added since, after earlier
+// steps gave the table their work, and that stop stays a failed verdict.
 func onlineAttachRunRefusal(err error, steps []executor.AttachPartitionStep) (verdict.Refusal, bool) {
 	if r, ok := onlineAttachRefusal(err); ok {
 		return r, true
 	}
-	if len(steps) == 0 && executor.OutcomeCode(err) == executor.CodeAttachPartitionIndexUnsupported {
-		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
+	if len(steps) > 0 {
+		return verdict.Refusal{}, false
 	}
-	return verdict.Refusal{}, false
+	switch executor.OutcomeCode(err) {
+	case executor.CodeAttachPartitionIndexUnsupported, executor.CodeAttachPartitionColumnRowType:
+		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
+	case executor.CodeAttachPartitionNotNullNotValid:
+		return verdict.Environmental(verdict.ReasonUnsupportedStatement), true
+	default:
+		return verdict.Refusal{}, false
+	}
 }
 
 // onlineAttachDetail says what a finished attach did, in one sentence.
@@ -286,12 +298,31 @@ func onlineAttachDetail(rep executor.AttachPartitionReport) string {
 // remains: it says how to find out, and that running the same statement
 // again resumes. A table lock the session cannot confirm is the exception:
 // the lock was never taken and nothing was given to the table.
-func onlineAttachFailureVerdict(st statement.Statement, err error) verdict.Verdict {
+//
+// A table to attach that is itself partitioned gets a parent's index from the
+// partitioned index build, and a stop of that build carries its typed account
+// of the ON ONLY indexes it removed and left: the verdict then carries the
+// same fields as the build's own verdict, partitioned_index_cancel after a
+// stop by the caller or from outside and partitioned_index_lock_lost after a
+// lost lock, and the detail names the same indexes from the same error. rep
+// names the table to attach, once the attach resolved it.
+func onlineAttachFailureVerdict(st statement.Statement, rep executor.AttachPartitionReport, err error) verdict.Verdict {
 	v := verdict.Verdict{
 		Outcome:   verdict.OutcomeFailed,
 		Code:      string(executor.OutcomeCode(err)),
 		Statement: st.SQL(),
 		Table:     qualified(st),
+	}
+	table := pgx.Identifier{rep.Schema, rep.Table}.Sanitize()
+	if lost, ok := errors.AsType[*executor.PartitionedIndexLockLostError](err); ok {
+		v.PartitionedIndexLockLost = partitionedIndexLockLostField(lost)
+		v.Detail = onlineAttachLockLostDetail(v.Table, table, lost)
+		return v
+	}
+	if cancelled, ok := partitionedIndexCancel(err); ok {
+		v.PartitionedIndexCancel = partitionedIndexCancelField(cancelled)
+		v.Detail = onlineAttachCancelDetail(table, cancelled)
+		return v
 	}
 	if _, commitUnknown := errors.AsType[*executor.CommitOutcomeUnknownError](err); commitUnknown {
 		v.Detail = fmt.Sprintf("outcome unknown: a COMMIT did not return success, so whether the attach committed cannot be established from the client; "+
@@ -310,4 +341,29 @@ func onlineAttachFailureVerdict(st statement.Statement, err error) verdict.Verdi
 	v.Detail = "the online attach stopped before it attached the table; what earlier steps gave the table stays, " +
 		"so run the same statement again to resume from it"
 	return v
+}
+
+// onlineAttachCancelDetail says what an online attach stopped in the
+// partitioned index build on table, the table to attach, removed and left:
+// the same clauses as the build's own detail, from the same error.
+func onlineAttachCancelDetail(table string, cancelled *executor.PartitionedIndexCancelError) string {
+	parts := []string{fmt.Sprintf("the caller stopped the online attach while it built the parent's index on %s, which is partitioned, before it attached the table", table)}
+	if cancelled.Cause == nil {
+		parts = []string{fmt.Sprintf("a partition's build was cancelled from outside pg-sprite, which stopped the online attach while it built the parent's index on %s, "+
+			"which is partitioned, before it attached the table", table)}
+	}
+	parts = append(parts, partitionedIndexCancelParts(table, cancelled)...)
+	parts = append(parts, fmt.Sprintf("what earlier steps gave %s, and the partition indexes built before the stop, stay; run the same statement again to resume from them", table))
+	return strings.Join(parts, "; ")
+}
+
+// onlineAttachLockLostDetail says what an online attach whose table lock on
+// parent was lost, while it built the parent's index on table, left: it
+// dropped no index, and each index is named with the statement that removes
+// it, from the same error as the verdict's field.
+func onlineAttachLockLostDetail(parent, table string, lost *executor.PartitionedIndexLockLostError) string {
+	parts := []string{fmt.Sprintf("the table lock of %s was lost while the online attach built the parent's index on %s, so the attach stopped and dropped no index", parent, table)}
+	parts = append(parts, partitionedIndexLockLostParts(lost)...)
+	parts = append(parts, partitionedIndexLockLostNextStep(table, lost))
+	return strings.Join(parts, "; ")
 }

@@ -214,10 +214,17 @@ func carrying(t *testing.T, verified checksum.VerifiedShadow, n int) checksum.Ve
 	for i := range keys {
 		keys[i] = int64(i + 1)
 	}
+	return carryingKeys(t, verified, keys...)
+}
+
+// carryingKeys returns verified with keys forged as the keys its pass left
+// for the swap to compare.
+func carryingKeys(t *testing.T, verified checksum.VerifiedShadow, keys ...int64) checksum.VerifiedShadow {
+	t.Helper()
 	field := reflect.ValueOf(&verified).Elem().FieldByName("carried")
 	require.True(t, field.IsValid(), "checksum.VerifiedShadow has a carried field")
 	reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Set(reflect.ValueOf(keys))
-	require.Len(t, verified.Carried(), n)
+	require.Len(t, verified.Carried(), len(keys))
 	return verified
 }
 

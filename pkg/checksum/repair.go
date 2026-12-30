@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/copier"
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/preflight"
 )
 
@@ -94,7 +95,9 @@ func (v *Verifier) recopy(ctx context.Context, pool *pgxpool.Pool, mismatches []
 		// Redundant safety closer: after a successful Commit this returns
 		// the guaranteed ErrTxClosed; on a failure path the server aborts
 		// the transaction with its session either way.
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		// INV: LK-2 — bounded, so a stalled network cannot hold the caller
+		// past its stop.
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 	repairs, err := v.recopyIn(ctx, tx, mismatches)
 	if err != nil {

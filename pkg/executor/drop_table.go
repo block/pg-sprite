@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/progress"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 )
@@ -190,12 +191,11 @@ func exclusiveTableAttempt(ctx context.Context, pool *pgxpool.Pool, schema, tabl
 	defer func() {
 		// Redundant safety closer: after a successful Commit this returns
 		// the guaranteed ErrTxClosed; on a failure path the server aborts
-		// the transaction with its session either way. It runs detached and
-		// bounded so a cancelled attempt still releases the table's lock and
-		// a wedged socket cannot hold the attempt open.
-		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
-		defer cancel()
-		_ = tx.Rollback(rollbackCtx)
+		// the transaction with its session either way.
+		// INV: LK-2 — it runs detached and bounded so a cancelled attempt
+		// still releases the table's lock and a wedged socket cannot hold
+		// the attempt open.
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 	// INV: LK-2 — the lock wait, the checks, and body all run under the
 	// caller's transaction-local budgets.

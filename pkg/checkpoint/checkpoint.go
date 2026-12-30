@@ -172,6 +172,13 @@ type Checkpoint struct {
 	// text is refused (ErrInvariantViolation), because another statement is
 	// a fresh start, which goes through Delete.
 	Statement string
+	// PartitionProgress is, for a run that copies a partition tree, each
+	// partition's frontier and checksum result, in the order the run lists
+	// the tree's partitions; it is empty for a plain table. A run that keeps
+	// it keeps its frontiers there alone, so Watermark stays the zero value.
+	// Unlike ShadowProof it is progress, not identity: each Save replaces
+	// the row's with its own, as it does the watermark.
+	PartitionProgress []PartitionProgress
 }
 
 // Fingerprints returns the statement identity the checkpoint carries.
@@ -205,6 +212,9 @@ func (c Checkpoint) validate() error {
 	}
 	if _, err := parsePhase(c.Phase.String()); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidCheckpoint, err)
+	}
+	if err := validatePartitionProgress(c.PartitionProgress, c.Watermark); err != nil {
+		return err
 	}
 	return validateShadowProof(c.ShadowProof)
 }

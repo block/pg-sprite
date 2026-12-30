@@ -847,13 +847,18 @@ type Verdict struct {
 	// unfinished unique index still acts on partitions created later until
 	// a rerun finishes the build. Nil for every other verdict, and when the
 	// stop left the build no ON ONLY index to report, as for a build that
-	// is not unique, which removes nothing.
+	// is not unique, which removes nothing. An online attach sets it the
+	// same way when it was stopped while it built a parent's index on a
+	// table to attach that is itself partitioned.
 	PartitionedIndexCancel *PartitionedIndexCancel `json:"partitioned_index_cancel,omitempty"`
 	// PartitionedIndexLockLost is set on the failed invariant-violation
 	// verdict of a partitioned index build whose table lock was lost: each
 	// index it left, with its table and the statement that removes it.
 	// Detail names the same indexes for a reader. Nil for every other
 	// verdict, and when the build read the catalog back and it held nothing.
+	// An online attach sets it the same way when its table lock was lost
+	// while it built a parent's index on a table to attach that is itself
+	// partitioned.
 	PartitionedIndexLockLost *PartitionedIndexLockLost `json:"partitioned_index_lock_lost,omitempty"`
 	// SaferIdiom is a native alternative to the refused statement, when one
 	// exists (e.g. CREATE INDEX CONCURRENTLY, ADD CONSTRAINT ... NOT VALID).
@@ -1013,6 +1018,15 @@ type Verdict struct {
 	// names the ones it cannot (a constraint index, or one of unknown kind),
 	// which leave only the locked --force run. Nil for every other verdict.
 	PartitionedIndexes []preflight.PartitionedIndex `json:"partitioned_indexes,omitempty"`
+	// RetypeIndexCopies is set on a failed verdict of the online partitioned
+	// retype, and on its partitioned-index-rebuild refusal, when index
+	// copies stand on the partitions: each copy, schema-qualified with every
+	// identifier quoted, as DROP INDEX CONCURRENTLY takes it, in tree order.
+	// A rerun of the same statement reuses them; with no run on the table in
+	// progress, DROP INDEX CONCURRENTLY removes each. Detail names the same
+	// copies. Nil for every other verdict, including a failed retype whose
+	// swap COMMIT has an unknown outcome.
+	RetypeIndexCopies []string `json:"retype_index_copies,omitempty"`
 }
 
 // RefusalCause is one of several causes behind a refusal: its typed cause,

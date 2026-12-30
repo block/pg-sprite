@@ -391,6 +391,10 @@ things differ:
   rerun takes what earlier steps left, creates the table's `ON ONLY` index
   again, recovers the stopped leaf's debris, and attaches.
 
+`migrate.Run`'s failed verdict for the attach carries the same fields as the
+build's: `partitioned_index_cancel` after a stop by the caller or from outside,
+and `partitioned_index_lock_lost` after a lost lock.
+
 The attach's own stop handling, its `DEFAULT` partition proof withdrawal,
 runs first, inside its body. The cleanup then adds at most
 2 × `sessionCleanupTimeout` (10 s) beyond what the attach took to return
@@ -584,9 +588,11 @@ ST-7 when a name moved:
   chain, so its own type and code never route an outcome the lost lock
   voids; `ReadBack` says when the read failed and every candidate is listed
   instead.
-- A step's transaction rolls back under a detached context bounded by
-  `sessionCleanupTimeout`, so a cancelled run leaves no transaction open on a
-  pooled connection.
+- A step's transaction rolls back through `dbconn.RollbackBounded`, the one
+  bound on a transaction's rollback after a stop: on a context detached from
+  the stop and capped at `dbconn.RollbackTimeout`, so a cancelled run leaves no
+  transaction open on a pooled connection. A rollback the cap ends closes its
+  connection, and the pool destroys it rather than reuse it.
 - Catalog reads are `pg_catalog`-qualified (CO-9). Generated SQL quotes every
   identifier with `pgx.Identifier{...}.Sanitize()`.
 

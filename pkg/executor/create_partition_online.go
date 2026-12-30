@@ -259,11 +259,17 @@ func requireNoRows(ctx context.Context, q querier, schema, name string) error {
 // ErrAttachPartitionTable (refuseNameKind), before the parent is read. A
 // standalone table under the name, which a stopped run leaves and its rerun
 // attaches, is read like a table still to create, so the dry run of a
-// resume reports the window the attach opens. opensWindow reports a DEFAULT
-// partition whose write window the caller accepted, which the attach will
-// open; it is false when a partition already stands under the name.
+// resume reports the window the attach opens, and is also refused for a
+// column the constraint step could not set NOT NULL
+// (requireAttachNotNullsSupported), since the create step takes it as it is.
+// opensWindow reports a DEFAULT partition whose write window the caller
+// accepted, which the attach will open; it is false when a partition
+// already stands under the name.
 func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (opensWindow bool, err error) {
 	var parentNode partitionNode
+	// standalone is the plain table found under the name, which the create
+	// step takes as it is; its oid is 0 when the create will make one.
+	var standalone attachTable
 	err = briefTx{pool: f.pool}.run(ctx, "resolve the parent of the partition", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {
 		found, exists, err := relationByName(ctx, tx, schema, f.attach.Name)
 		if err != nil {
@@ -279,6 +285,7 @@ func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (o
 			if err := refuseNameKind(found); err != nil {
 				return err
 			}
+			standalone = attachTable{oid: found.oid, schema: found.schema, name: found.name}
 		}
 		parent, err := f.resolveParent(ctx, tx)
 		if err != nil {
@@ -315,7 +322,10 @@ func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (o
 	if _, _, err = deriveAttachBoundCheck(ctx, briefTx{pool: f.pool}, parentNode.oid, f.attach.Bound); err != nil {
 		return false, err
 	}
-	err = briefTx{pool: f.pool}.run(ctx, "read the parent's indexes", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = briefTx{pool: f.pool}.run(ctx, "read the parent's indexes and NOT NULL columns", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {
+		if err := requireStandaloneNotNullsSupported(ctx, tx, parentNode.oid, standalone); err != nil {
+			return err
+		}
 		return requireCreatedPartitionIndexesSupported(ctx, tx, parentNode)
 	})
 	if err != nil {

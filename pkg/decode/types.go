@@ -78,10 +78,16 @@ type ChangeEvent struct {
 	// between the two for as long as the wait lasts — so a reader that
 	// takes a snapshot after the change arrived checks Xid against that
 	// snapshot before it trusts a read to see the change.
-	Xid     uint32
-	Key     int64
-	OldKey  *int64
-	Columns []Column
+	Xid uint32
+	// Partition is, for a partition tree's stream, the name of the leaf
+	// partition the change was written to, in the tree's schema; it is
+	// empty for a plain table. A row an UPDATE moves to another partition
+	// arrives as a Delete in its old leaf and an Insert in its new one, each
+	// naming its own leaf.
+	Partition string
+	Key       int64
+	OldKey    *int64
+	Columns   []Column
 }
 
 // PresentColumns returns only values present in the decoded row image.

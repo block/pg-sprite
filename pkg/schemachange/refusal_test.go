@@ -27,6 +27,7 @@ func TestEveryRefusalCauseNamesItsInvariant(t *testing.T) {
 		CauseProofEmpty:               "ST-6",
 		CauseSourceShape:              "ST-6",
 		CauseRelationReplaced:         "ST-6",
+		CausePartitionTreeDrift:       "ST-6",
 		CauseStatementTarget:          "ST-7",
 		CauseStatementConversion:      "ST-7",
 		CauseShadowOwner:              "ST-5",
@@ -41,6 +42,7 @@ func TestEveryRefusalCauseNamesItsInvariant(t *testing.T) {
 		CauseIndexInvalid:             "ST-5",
 		CauseNameTaken:                "ST-5",
 		CauseCutoverUnverified:        "CO-1",
+		CauseCutoverCarryExceeded:     "CO-1",
 		CauseCutoverUndrained:         "CO-1",
 		CauseCutoverUnfenced:          "CO-1",
 		CauseDrainDeferred:            "CO-6",
@@ -66,6 +68,7 @@ func TestEveryRefusalCauseNamesItsInvariant(t *testing.T) {
 		CauseCopyChunksInFlight:       "LK-3",
 		CauseCopyConversionDrift:      "CO-9",
 		CauseCopyChunkUnknown:         "ST-6",
+		CauseShadowPartitionLocal:     "ST-5",
 	}
 	assert.Len(t, RefusalCauses(), len(want), "every registered cause has an expected invariant")
 	for _, cause := range RefusalCauses() {
@@ -101,6 +104,7 @@ func TestEveryRefusalCauseNamesItsClass(t *testing.T) {
 		CauseStatementNewColumn:       refusal.ClassCapabilityBoundary,
 		CauseStatementNewSequence:     refusal.ClassCapabilityBoundary,
 		CauseCutoverUnverified:        refusal.ClassInvariantViolation,
+		CauseCutoverCarryExceeded:     refusal.ClassEnvironmental,
 		CauseCutoverUndrained:         refusal.ClassInvariantViolation,
 		CauseCutoverUnfenced:          refusal.ClassEnvironmental,
 		CauseDrainDeferred:            refusal.ClassEnvironmental,
@@ -111,6 +115,8 @@ func TestEveryRefusalCauseNamesItsClass(t *testing.T) {
 		CauseIndexInvalid:             refusal.ClassEnvironmental,
 		CauseNameTaken:                refusal.ClassEnvironmental,
 		CauseSwapMismatch:             refusal.ClassInvariantViolation,
+		CauseShadowPartitionLocal:     refusal.ClassCapabilityBoundary,
+		CausePartitionTreeDrift:       refusal.ClassEnvironmental,
 		CauseOutcomeAmbiguous:         refusal.ClassEnvironmental,
 		CauseResumeTerminal:           refusal.ClassInvariantViolation,
 		CauseResumeCutover:            refusal.ClassInvariantViolation,

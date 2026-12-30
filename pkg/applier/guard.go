@@ -33,7 +33,7 @@ func (f *Flusher) begin(ctx context.Context, pool *pgxpool.Pool) (pgx.Tx, error)
 		return nil, fmt.Errorf("begin flush into %s.%s: %w", f.shadow.Schema(), f.shadow.ShadowTable(), err)
 	}
 	if err := f.guard(ctx, tx); err != nil {
-		if rollbackErr := tx.Rollback(context.WithoutCancel(ctx)); rollbackErr != nil {
+		if rollbackErr := dbconn.RollbackBounded(ctx, tx); rollbackErr != nil {
 			return nil, errors.Join(err, fmt.Errorf("roll back flush into %s.%s: %w", f.shadow.Schema(), f.shadow.ShadowTable(), rollbackErr))
 		}
 		return nil, err

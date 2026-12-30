@@ -174,9 +174,10 @@ type AttachPartitionReport struct {
 	Attached bool `json:"attached"`
 	// TableScan says whether the ATTACH this run ran read the table's rows
 	// under ACCESS EXCLUSIVE: AttachScanSkipped when it did not, and
-	// AttachScanNotSkipped when the server did not take the table's proof
-	// CHECK as implying the bound and checked the rows, or its partitions'
-	// rows. The attach goes on either way. Set only when Attached.
+	// AttachScanNotSkipped when the server did not confirm it took the
+	// table's proof CHECK as implying the bound, so it may have checked the
+	// rows, or its partitions' rows. The attach goes on either way. Set only
+	// when Attached.
 	TableScan AttachScan `json:"table_scan,omitempty"`
 	// DefaultScan says the same of the parent's DEFAULT partition and its
 	// proof, or is AttachScanNoDefaultPartition when there is no DEFAULT
@@ -315,7 +316,7 @@ func attachPartitionWith(ctx context.Context, cfg dbconn.Config, pool *pgxpool.P
 	if !ran {
 		return rep, err
 	}
-	// INV: LK-1 — a lost lock dropped nothing; the error names what the
+	// INV: LK-1 — a lost lock dropped no index; the error names what the
 	// index step's partitioned build created and left, still coded
 	// invariant-violation.
 	err = withAttachIndexLockLostLeftovers(ctx, err, stepErr)
@@ -501,7 +502,9 @@ func (f attachPartitionFlow) readMembership(ctx context.Context, table attachTab
 // one with inheritance children, a partitioned one whose tree
 // requireAttachTableTree refuses or that a unique
 // index or key of the parent cannot be built on (requireAttachUniqueKeys),
-// one the index step could not give a parent index or key
+// one with a column the constraint step could not set NOT NULL
+// (requireAttachNotNullsSupported) or that the index step could not give
+// a parent index or key
 // (requireAttachIndexesSupported), and a DEFAULT partition whose write
 // window the caller did not accept. It is the last refusal before the
 // attach gives the table anything.
@@ -522,7 +525,10 @@ func (f attachPartitionFlow) refusePrepare(ctx context.Context, m attachMembersh
 	} else if err := f.refuseInheritanceParent(ctx, table); err != nil {
 		return err
 	}
-	err := briefTx{pool: f.pool}.read(ctx, "read the indexes of "+table.qualified()+" and of its partitioned parent", func(ctx context.Context, q querier) error {
+	err := briefTx{pool: f.pool}.read(ctx, "read the NOT NULL columns and indexes of "+table.qualified()+" and of its partitioned parent", func(ctx context.Context, q querier) error {
+		if err := requireAttachNotNullsSupported(ctx, q, target.parentOID, table); err != nil {
+			return err
+		}
 		return requireAttachIndexesSupported(ctx, q, target.parentOID, table.node())
 	})
 	if err != nil {
@@ -782,7 +788,7 @@ func resolveAttachName(ctx context.Context, tx pgx.Tx, schema, name string) (uin
 // the attach needs to change only the catalog.
 func (f attachPartitionFlow) prepare(ctx context.Context, parentOID uint32, m attachMembership, table attachTable, target attachPartitionTarget) error {
 	if err := f.refusePrepare(ctx, m, table, target); err != nil {
-		return err
+		return prepareRefusal{err: err}
 	}
 	stale, err := dropOtherBoundProofs(ctx, f.pool, target.bound, f.opts.HolderWait, f.tracker, everyBoundProof)
 	for _, name := range stale {

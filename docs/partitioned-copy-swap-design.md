@@ -189,7 +189,11 @@ The tree check reads every partition's OID, name, schema, parent, bound text, pa
 whether its detach is pending, compares them with the proof, and runs at each checkpoint write and
 again under the cutover lock. On a difference it stops the run with the typed
 `partition-tree-drift`, naming every partition added, gone, or changed. The run keeps the shadow
-for a `--restart`, which rebuilds the tree.
+for a `--restart`, which rebuilds the tree. The cutover gate also reads the shadow tree and
+refuses it the same way when its partitions no longer pair with the source partitions the build
+recorded, or a pair's shadow partition is no longer the relation the build created: a table
+attached to the shadow root would bring unverified rows live, and a renamed or replaced shadow
+partition is not the one its leaf proof verified.
 
 pg-sprite's advisory lock keeps a second pg-sprite run that names the root off the tree. A run
 that names a partition takes that partition's key instead, so pg-sprite runs on the partitions
@@ -227,7 +231,8 @@ Then, under one `ACCESS EXCLUSIVE` lock statement on the source root and the sha
 recurses to its partitions), one transaction:
 
 1. Drains the stream, re-runs the shape check and the tree check (P5), re-verifies the proofs,
-   and compares each leaf's fidelity facts (P2) with its shadow leaf's.
+   compares each leaf's fidelity facts (P2) with its shadow leaf's, and refuses a shadow leaf that
+   now carries something of its own, such as a `CHECK` constraint added to it after the gate.
 2. Renames the source root and its indexes to `_old` names, and the shadow root to the source's
    name, as D8 does for a plain table.
 3. Renames every source partition, sub-partitioned ones included, and its indexes to

@@ -19,26 +19,38 @@ const attachRooms2027Online = `ALTER TABLE %[1]s.rooms
 	ATTACH PARTITION rooms_2027
 	FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`
 
-// requireIndexUnsupportedRefused asserts that the run refuses the attach of
-// table to parent, sql, with errAttachIndexUnsupported before any step, so
-// the table and the parent's other partitions are as they were and the
-// table is not attached, and that the dry run's admission refuses it alike.
-func (f attachProofFixture) requireIndexUnsupportedRefused(t *testing.T, parent, table, sql string) {
+// requireIndexUnsupportedRefused is requireRefusedBeforeAnyStep for the
+// attach of rooms_2027 to rooms under a parent index or key the index step
+// cannot give the table.
+func (f attachProofFixture) requireIndexUnsupportedRefused(t *testing.T) {
 	t.Helper()
+	err := f.requireRefusedBeforeAnyStep(t, "rooms", attachRooms2027Online, errAttachIndexUnsupported)
+	assert.Equal(t, CodeAttachPartitionIndexUnsupported, OutcomeCode(err))
+}
+
+// requireRefusedBeforeAnyStep asserts that the run refuses sql, the attach
+// of parent_2027 to parent, with want before any step, so the table and
+// parent_2026 are as they were and the table is not attached, and that the
+// dry run's admission refuses it alike, with the same outcome code. It
+// returns the run's error.
+func (f attachProofFixture) requireRefusedBeforeAnyStep(t *testing.T, parent, sql string, want error) error {
+	t.Helper()
+	table := parent + "_2027"
 	watched := []string{table, parent + "_2026"}
 	before := f.catalogOf(t, watched)
 
-	rep, err := f.attachOnlineTo(t, parent, f.pool, sql, attachFlowOptions, RunStep{})
-	require.ErrorIs(t, err, errAttachIndexUnsupported)
-	assert.Equal(t, CodeAttachPartitionIndexUnsupported, OutcomeCode(err))
+	rep, runErr := f.attachOnlineTo(t, parent, f.pool, sql, attachFlowOptions, RunStep{})
+	require.ErrorIs(t, runErr, want)
 	assert.Empty(t, rep.Steps, "nothing was added")
 	assert.False(t, rep.Attached)
 	assert.Empty(t, f.partitionBound(t, table), "not attached")
 	// No bound proof, NOT NULL, CHECK, key, or index reached the table.
 	assert.Equal(t, before, f.catalogOf(t, watched))
 
-	_, err = AdmitAttachPartition(t.Context(), f.pool, fmt.Sprintf(sql, f.schema), true)
-	require.ErrorIs(t, err, errAttachIndexUnsupported)
+	_, admitErr := AdmitAttachPartition(t.Context(), f.pool, fmt.Sprintf(sql, f.schema), true)
+	require.ErrorIs(t, admitErr, want)
+	assert.Equal(t, OutcomeCode(runErr), OutcomeCode(admitErr), "the dry run and the run refuse alike")
+	return runErr
 }
 
 // The table's columns allow NULL and it carries no proof, so a run that went
@@ -64,7 +76,7 @@ func TestAttachPartitionOnlineRefusesAParentIndexItCannotGiveBeforeAnyStep(t *te
 					room integer,
 					day date
 				)`)
-			f.requireIndexUnsupportedRefused(t, "rooms", "rooms_2027", attachRooms2027Online)
+			f.requireIndexUnsupportedRefused(t)
 		})
 
 		// A DEFERRABLE key checks uniqueness only at commit, and the key
@@ -83,7 +95,7 @@ func TestAttachPartitionOnlineRefusesAParentIndexItCannotGiveBeforeAnyStep(t *te
 					room integer,
 					day date
 				)`)
-			f.requireIndexUnsupportedRefused(t, "rooms", "rooms_2027", attachRooms2027Online)
+			f.requireIndexUnsupportedRefused(t)
 		})
 
 		// The key's index carries an INCLUDE column, and the attach builds
@@ -104,7 +116,7 @@ func TestAttachPartitionOnlineRefusesAParentIndexItCannotGiveBeforeAnyStep(t *te
 					day date,
 					guest text
 				)`)
-			f.requireIndexUnsupportedRefused(t, "rooms", "rooms_2027", attachRooms2027Online)
+			f.requireIndexUnsupportedRefused(t)
 		})
 	})
 }
@@ -133,7 +145,7 @@ func TestAttachPartitionOnlineRefusesAPartitionedTablesOwnExclusionConstraint(t 
 			) PARTITION BY RANGE (day);
 			CREATE TABLE %[1]s.rooms_2027_h1 PARTITION OF %[1]s.rooms_2027
 				FOR VALUES FROM ('2027-01-01') TO ('2027-07-01')`)
-		f.requireIndexUnsupportedRefused(t, "rooms", "rooms_2027", attachRooms2027Online)
+		f.requireIndexUnsupportedRefused(t)
 	})
 }
 
